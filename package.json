@@ -1,7 +1,7 @@
 {
   "name": "nyx",
   "productName": "Nyx",
-  "version": "1.4.3",
+  "version": "1.4.4",
   "description": "Nyx – Chat, Anrufe & Bildschirm teilen mit deinen Freunden",
   "main": "electron/main.js",
   "author": "Elias",
