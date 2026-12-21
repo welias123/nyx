@@ -1,4 +1,5 @@
-# Baut automatisch die NyxSetup.exe und veröffentlicht sie als GitHub Release.
+# Baut automatisch die NyxSetup.exe, veröffentlicht sie als GitHub Release (für die
+# automatischen Updates in der App) und legt sie danach auf die Website.
 # Auslöser: ein Tag wie v1.0.1 pushen – oder im Tab "Actions" auf "Run workflow" klicken.
 name: Nyx bauen & veröffentlichen
 
@@ -32,11 +33,25 @@ jobs:
       - name: Icons erzeugen
         run: npm run icon
 
-      - name: NyxSetup.exe bauen und als Release hochladen
+      - name: NyxSetup.exe bauen
+        shell: bash
+        run: npx electron-builder --win --x64 --publish never
+
+      # Ein einziges Release mit allen Dateien anlegen (electron-builder hat beim
+      # gleichzeitigen Hochladen manchmal zwei Releases pro Version erzeugt).
+      - name: Als GitHub Release veröffentlichen
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: npx electron-builder --win --x64 --publish always
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          TAG="v$VERSION"
+          FILES="dist/NyxSetup.exe dist/NyxSetup.exe.blockmap dist/latest.yml"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$TAG" $FILES --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" $FILES --repo "$GITHUB_REPOSITORY" --title "$VERSION" --notes "Nyx $VERSION" --latest
+          fi
 
       - name: Website mit der neuen Version veröffentlichen
         shell: bash

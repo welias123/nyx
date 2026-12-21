@@ -35,7 +35,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p website/download
-          if gh release download --repo "$GITHUB_REPOSITORY" --pattern NyxSetup.exe --dir website/download; then
+          if curl -fsSL -o website/download/NyxSetup.exe "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/NyxSetup.exe"; then
             SIZE=$(stat -c %s website/download/NyxSetup.exe)
             gh release view --repo "$GITHUB_REPOSITORY" --json tagName,publishedAt \
               --jq "{version: (.tagName | ltrimstr(\"v\")), date: .publishedAt, size: $SIZE}" \
