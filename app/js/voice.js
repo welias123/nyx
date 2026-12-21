@@ -313,7 +313,7 @@ function applyEncodings(p) {
   if (!V || p.tx.length < 4) return;
   setEncoding(p.tx[0].sender, V.bitrate, undefined);
   if (V.cam) setEncoding(p.tx[1].sender, 1_500_000, 30, 'balanced', 1, 'low');
-  if (p.sendingScreen) setEncoding(p.tx[2].sender, V.screenQ.br, V.screenQ.fps, V.screenQ.fps >= 60 ? 'maintain-framerate' : 'maintain-resolution', V.screenScale);
+  if (p.sendingScreen) setEncoding(p.tx[2].sender, V.screenQ.br, V.screenQ.fps, 'maintain-resolution', V.screenScale);
 }
 
 // Bildschirm nur an die senden, die auf "Stream ansehen" geklickt haben (spart Upload – wie bei Discord)

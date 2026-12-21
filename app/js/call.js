@@ -16,13 +16,18 @@ export const RESOLUTIONS = [
   { key: '1440', label: '1440p', sub: '2K', w: 2560, h: 1440 },
   { key: 'source', label: 'Quelle', sub: 'bis 4K', w: 3840, h: 2160 },
 ];
-export const FPS = [15, 30, 60];
-const BITRATE = { 720: [2.5, 3.5, 5], 1080: [4, 6, 9], 1440: [6, 10, 16], source: [8, 14, 24] }; // Mbit/s bei 15/30/60 FPS
+export const FPS = [30, 60, 120, 240];
+// Mbit/s bei 30/60/120/240 FPS – mehr Bilder pro Sekunde brauchen mehr Upload
+const BITRATE = { 720: [3.5, 5, 8, 12], 1080: [6, 9, 14, 20], 1440: [10, 16, 25, 35], source: [14, 24, 35, 50] };
+export const nearestFps = f => FPS.reduce((a, b) => (Math.abs(b - f) < Math.abs(a - f) ? b : a), 60);
 export function qualityOf(resKey = settings.streamRes, fps = settings.streamFps) {
   const r = RESOLUTIONS.find(x => x.key === resKey) || RESOLUTIONS[2];
-  const br = BITRATE[r.key][FPS.indexOf(fps) < 0 ? 2 : FPS.indexOf(fps)] * 1e6;
+  fps = nearestFps(Number(fps) || 60);
+  const br = BITRATE[r.key][FPS.indexOf(fps)] * 1e6;
   return { ...r, fps, br };
 }
+// Ungefährer Upload, den man dafür braucht (Bitrate + Puffer)
+export const uploadNeed = q => Math.ceil((q.br / 1e6) * 1.25);
 
 export const callState = { muted: localStorage.getItem('nyx.muted') === '1', deaf: localStorage.getItem('nyx.deaf') === '1' };
 let C = null;             // aktueller Anruf
@@ -264,7 +269,7 @@ export function preferH264(tx) {
 
 // WebRTC startet normalerweise mit ~0,3 Mbit/s und regelt nur langsam hoch – ein 2K-Stream wäre
 // dann die ersten 10–20 Sekunden matschig. Diese Codec-Hinweise lassen ihn sofort mit hoher Bitrate starten.
-const START_KBPS = 10000, MAX_KBPS = 40000;
+const START_KBPS = 12000, MAX_KBPS = 60000;
 export function boostSdp(desc) {
   if (!desc?.sdp) return desc;
   const extra = `x-google-start-bitrate=${START_KBPS};x-google-max-bitrate=${MAX_KBPS}`;
@@ -284,7 +289,7 @@ export function boostSdp(desc) {
 function applyEncodings() {
   if (!C) return;
   if (C.cam) setEncoding(C.tx[1].sender, 2_500_000, 30, 'balanced', 1, 'low');
-  if (C.screen) setEncoding(C.tx[2].sender, C.screenQ.br, C.screenQ.fps, C.screenQ.fps >= 60 ? 'maintain-framerate' : 'maintain-resolution', C.screenScale);
+  if (C.screen) setEncoding(C.tx[2].sender, C.screenQ.br, C.screenQ.fps, 'maintain-resolution', C.screenScale);
   setEncoding(C.tx[0].sender, 128_000, undefined);
 }
 
@@ -561,7 +566,7 @@ export function openStreamDialog() {
 
 // Auswahl: Bildschirm/Fenster + Qualität. Wird von Anrufen und Sprachkanälen benutzt.
 export function openStreamPicker(onPicked) {
-  let res = settings.streamRes, fps = settings.streamFps, audio = settings.streamAudio;
+  let res = settings.streamRes, fps = nearestFps(Number(settings.streamFps) || 60), audio = settings.streamAudio;
   let sources = [], selected = null, tab = 'screen';
 
   const { el: m, close } = openModal(`
@@ -583,7 +588,8 @@ export function openStreamPicker(onPicked) {
   const info = m.querySelector('#q-info');
   const updInfo = () => {
     const q = qualityOf(res, fps);
-    info.textContent = `${q.label}${q.sub ? ' (' + q.sub + ')' : ''} · ${fps} FPS · bis ${(q.br / 1e6).toFixed(0)} Mbit/s Upload. ${q.br >= 10e6 ? 'Für 2K/60 brauchst du ca. 15+ Mbit/s Upload.' : ''}`;
+    const hz = selected?.type === 'screen' ? selected.hz : 0;
+    info.textContent = `${q.label}${q.sub ? ' (' + q.sub + ')' : ''} · ${fps} FPS · bis ${(q.br / 1e6).toFixed(0)} Mbit/s. Dafür brauchst du ca. ${uploadNeed(q)} Mbit/s Upload.${hz && fps > hz + 1 ? ` Achtung: Dieser Bildschirm hat nur ${hz} Hz – mehr als ${hz} FPS gehen damit nicht.` : ''}${fps > 60 ? ' Wie viele FPS wirklich ankommen, hängt von deinem PC ab – die echten FPS siehst du oben rechts im Stream.' : ''}`;
   };
   updInfo();
   m.querySelector('#q-res').addEventListener('click', e => { const b = e.target.closest('[data-r]'); if (!b) return; res = b.dataset.r; m.querySelectorAll('[data-r]').forEach(x => x.classList.toggle('active', x === b)); setSetting('streamRes', res); updInfo(); });
@@ -599,6 +605,7 @@ export function openStreamPicker(onPicked) {
         <div class="src-name">${s.icon ? `<img class="src-ic" src="${s.icon}" alt="">` : ''}<span>${esc(s.name)}</span></div>
         ${s.type === 'screen' ? `<div class="src-meta">${s.primary ? '<b class="pill">Hauptbildschirm</b>' : ''}${s.width ? `${s.width}×${s.height}` : ''}${s.hz ? ` · ${s.hz} Hz` : ''}</div>` : ''}
       </button>`).join('') || `<p class="muted pad">Keine ${tab === 'screen' ? 'Bildschirme' : 'Fenster'} gefunden.</p>`;
+      updInfo();
     };
     desktop.screen.sources().then(list => {
       sources = list;
@@ -635,6 +642,15 @@ async function captureDesktop(src, q, audio) {
   const capH = native ? Math.min(src.height, 2160) : q.h;
   const mandatory = { chromeMediaSource: 'desktop', chromeMediaSourceId: src.id, maxFrameRate: q.fps, maxWidth: capW, maxHeight: capH };
   const wantAudio = audio && src.type === 'screen';
+  // Bevorzugt: PC-Ton OHNE Nyx selbst – sonst hört dein Freund seine eigene Stimme im Stream (Echo)
+  if (wantAudio && desktop?.sysaudio && window.MediaStreamTrackGenerator) {
+    try {
+      const vs = await navigator.mediaDevices.getUserMedia({ video: { mandatory }, audio: false });
+      const at = await systemAudioTrack();
+      if (at) { vs.addTrack(at); return vs; }
+      vs.getTracks().forEach(t => t.stop());
+    } catch (e) { console.warn('PC-Ton ohne Nyx', e); }
+  }
   try {
     return await navigator.mediaDevices.getUserMedia({ video: { mandatory }, audio: wantAudio ? { mandatory: { chromeMediaSource: 'desktop' } } : false });
   } catch (e) {
@@ -649,6 +665,23 @@ async function captureDesktop(src, q, audio) {
     await desktop.screen.select({ id: src.id, audio: wantAudio });
     return navigator.mediaDevices.getDisplayMedia({ video: { width: { ideal: q.w }, height: { ideal: q.h }, frameRate: { ideal: q.fps, max: q.fps } }, audio: wantAudio });
   }
+}
+
+// Macht aus den Daten von NyxAudio.exe (48 kHz, Stereo, 16 Bit) eine Audiospur für WebRTC
+export async function systemAudioTrack() {
+  if (!(await desktop.sysaudio.start())) return null;
+  const gen = new MediaStreamTrackGenerator({ kind: 'audio' });
+  const writer = gen.writable.getWriter();
+  let ts = 0, stopped = false;
+  const off = desktop.sysaudio.onData(u8 => {
+    const frames = u8.byteLength / 4;
+    if (!frames || stopped) return;
+    try { writer.write(new AudioData({ format: 's16', sampleRate: 48000, numberOfFrames: frames, numberOfChannels: 2, timestamp: ts, data: u8 })).catch(() => {}); } catch {}
+    ts += Math.round(frames * 1e6 / 48000);
+  });
+  const stop0 = gen.stop.bind(gen);
+  gen.stop = () => { if (stopped) return; stopped = true; off(); desktop.sysaudio.stop(); writer.close().catch(() => {}); stop0(); };
+  return gen;
 }
 
 function captureBrowser(q, audio) {
@@ -673,7 +706,8 @@ async function startScreen(stream, q) {
   const at = stream.getAudioTracks()[0];
   await C.tx[3].sender.replaceTrack(at || null);
   C.stageEl.querySelector('[data-tile="my-screen"] video').srcObject = new MediaStream([vt]);
-  await setEncoding(C.tx[2].sender, q.br, q.fps, q.fps >= 60 ? 'maintain-framerate' : 'maintain-resolution', scale);
+  // Immer die gewählte Auflösung halten (wie bei Discord): wird das Internet knapp, gibt es kurz weniger FPS statt eines matschigen Bildes
+  await setEncoding(C.tx[2].sender, q.br, q.fps, 'maintain-resolution', scale);
   snd.streamStart();
   sendState(); renderStage(); renderVoicePanel();
 }
@@ -752,6 +786,11 @@ function buildStage() {
       applyOutput();
     } });
   });
+  C.stageEl.addEventListener('click', e => {
+    const t = e.target.closest('.screen-tile');
+    if (!t || e.target.closest('button, input, label, .tile-tools')) return;
+    focusTile(C.stageEl, t);
+  });
   C.stageEl.addEventListener('dblclick', e => { const t = e.target.closest('.screen-tile'); if (t) toggleFs(t); });
   C.stageEl.addEventListener('input', e => {
     if (e.target.dataset.c === 'pvol') { C.peerVol = e.target.value / 100; setUserVolPct(C.peer, Number(e.target.value)); }
@@ -769,6 +808,15 @@ function buildStage() {
     $('#voice-panel')?.classList.toggle('speaking', me || pe);
   }, 120));
   C.timers.push(setInterval(updateStats, 1000));
+}
+
+// Klick auf einen Bildschirm: groß nach vorne, die anderen klein darunter. Nochmal klicken = zurück.
+export function focusTile(stage, t) {
+  const main = t.parentElement;
+  const on = !t.classList.contains('focused') && !t.hidden;
+  main.querySelectorAll('.tile.focused').forEach(x => x.classList.remove('focused'));
+  if (on) t.classList.add('focused');
+  main.classList.toggle('focus-mode', on);
 }
 
 function toggleFs(elm) {
@@ -830,6 +878,8 @@ function statusText() {
 function renderStage() {
   if (!C?.stageEl) return;
   const s = C.stageEl;
+  const fo = s.querySelector('.tile.focused'); // Fokus aufheben, wenn der Stream weg ist
+  if (fo?.hidden) focusTile(s, fo);
   const rs = C.remoteState;
   s.dataset.status = C.status;
   s.classList.toggle('no-stats', !settings.showStats);

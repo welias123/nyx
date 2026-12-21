@@ -33,6 +33,10 @@ jobs:
       - name: Icons erzeugen
         run: npm run icon
 
+      - name: Ton-Helfer bauen (NyxAudio.exe – PC-Sound ohne Nyx, kein Echo)
+        shell: pwsh
+        run: '& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" -nologo -optimize+ -platform:x64 -target:exe -out:native\NyxAudio.exe native\NyxAudio.cs; if (!(Test-Path native\NyxAudio.exe)) { exit 1 }'
+
       - name: NyxSetup.exe bauen
         shell: bash
         run: npx electron-builder --win --x64 --publish never

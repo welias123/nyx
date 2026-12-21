@@ -20,6 +20,11 @@ contextBridge.exposeInMainWorld('nyx', {
     flash: on => ipcRenderer.send('win:flash', on),
     badge: count => ipcRenderer.send('win:badge', count),
   },
+  sysaudio: {
+    start: () => ipcRenderer.invoke('sysaudio:start'),
+    stop: () => ipcRenderer.send('sysaudio:stop'),
+    onData: cb => { const h = (e, d) => cb(d); ipcRenderer.on('sysaudio:data', h); return () => ipcRenderer.removeListener('sysaudio:data', h); },
+  },
   screen: {
     sources: () => ipcRenderer.invoke('screen:sources'),
     select: src => ipcRenderer.invoke('screen:select', src),

@@ -4,6 +4,8 @@ const {
   Tray, Menu, nativeImage, shell, globalShortcut, Notification,
 } = require('electron');
 const path = require('path');
+const fs = require('fs');
+const { spawn } = require('child_process');
 const { pathToFileURL } = require('url');
 
 const APP_DIR = path.join(__dirname, '..', 'app');
@@ -155,7 +157,42 @@ function setupPermissions() {
 }
 
 // ---------- IPC ----------
+// ---------- PC-Ton ohne Nyx (kein Echo der eigenen Stimme im Stream) ----------
+// NyxAudio.exe nimmt den ganzen PC-Sound auf, aber ohne alles, was Nyx selbst abspielt.
+let sysAudio = null;
+const sysAudioExe = () => app.isPackaged ? path.join(process.resourcesPath, 'NyxAudio.exe') : path.join(__dirname, '..', 'native', 'NyxAudio.exe');
+function stopSysAudio() {
+  const p = sysAudio; sysAudio = null;
+  if (!p) return;
+  try { p.stdin.end(); } catch {}
+  try { p.kill(); } catch {}
+}
+function startSysAudio(wc) {
+  stopSysAudio();
+  const exe = sysAudioExe();
+  if (process.platform !== 'win32' || !fs.existsSync(exe)) return Promise.resolve(false);
+  return new Promise(resolve => {
+    let done = false, rest = null;
+    const finish = ok => { if (done) return; done = true; if (!ok) stopSysAudio(); resolve(ok); };
+    const p = spawn(exe, [String(process.pid)], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    sysAudio = p;
+    p.stderr.on('data', d => { const s = d.toString(); if (s.includes('OK')) finish(true); else if (s.includes('FEHLER')) { console.warn('NyxAudio:', s.trim()); finish(false); } });
+    p.stdout.on('data', d => {
+      if (sysAudio !== p || wc.isDestroyed()) return;
+      const b = rest ? Buffer.concat([rest, d]) : d;
+      const n = b.length - (b.length % 4); // nur ganze Stereo-Samples weitergeben
+      rest = n < b.length ? Buffer.from(b.subarray(n)) : null;
+      if (n) wc.send('sysaudio:data', b.subarray(0, n));
+    });
+    p.on('error', () => finish(false));
+    p.on('exit', () => { if (sysAudio === p) sysAudio = null; finish(false); });
+    setTimeout(() => finish(false), 4000);
+  });
+}
+
 function setupIpc() {
+  ipcMain.handle('sysaudio:start', e => startSysAudio(e.sender));
+  ipcMain.on('sysaudio:stop', () => stopSysAudio());
   ipcMain.on('win:minimize', () => win?.minimize());
   ipcMain.on('win:maximize', () => { if (!win) return; win.isMaximized() ? win.unmaximize() : win.maximize(); });
   ipcMain.on('win:close', () => win?.close());
@@ -316,5 +353,5 @@ app.whenReady().then(() => {
 });
 
 app.on('before-quit', () => { quitting = true; });
-app.on('will-quit', () => globalShortcut.unregisterAll());
+app.on('will-quit', () => { globalShortcut.unregisterAll(); stopSysAudio(); });
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
