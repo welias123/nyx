@@ -56,10 +56,10 @@ const startFlags = readStartFlags();
 // Grafikkarte voll und ihr Video-Dekoder kommt nicht hinterher -> Bilder werden weggeworfen, das Bild stockt
 // und muss ständig neu angefordert werden. Gemessen mit Spiel-Last: Grafikkarte 9–47 von 60 Bildern, Prozessor 60 von 60.
 if (!startFlags.hwDecode) app.commandLine.appendSwitch('disable-accelerated-video-decode');
-// Bandbreite: Die neue Verlust-Steuerung von WebRTC (LossBasedBweV2) drückt die Bitrate nach einem kurzen Paketverlust
-// sehr tief und lässt sie nur langsam wieder hoch -> pixelig, Bilder fallen weg. Die bewährte alte Steuerung erholt sich
-// gemessen deutlich schneller (6-Mbit/s-Leitung: ~5,7 statt ~2,3 Mbit/s nach einem Verlust).
-app.commandLine.appendSwitch('force-fieldtrials', 'WebRTC-Bwe-LossBasedBweV2/Enabled:false/');
+// Feste Untergrenze für Video: Der Encoder bekommt nie weniger als 3,5 Mbit/s, auch wenn WebRTC nach einem kurzen
+// Paketverlust die Bandbreite viel zu tief schätzt (gemessen fiel das Ziel sonst auf 0,1–0,8 Mbit/s -> pixelig, kaum Bilder).
+// Getestet auf einer nachgebauten 8-Mbit/s-Leitung: ohne 2,2–2,7 Mbit/s Tiefstwert, mit Untergrenze nie unter 3,5.
+app.commandLine.appendSwitch('force-fieldtrials', 'WebRTC-Video-MinVideoBitrate/Enabled,br:3500kbps/');
 
 // Eigenes Protokoll nyx:// – lädt die App-Dateien wie eine echte Webseite (für Module, IndexedDB usw.)
 protocol.registerSchemesAsPrivileged([{

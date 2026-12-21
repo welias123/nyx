@@ -384,7 +384,7 @@ const RENDER = {
       <div class="note" id="s-hwdec-note" hidden></div>
       <h3>Gut zu wissen</h3>
       <ul class="tips">
-        <li>Für <b>1440p mit 60 FPS</b> brauchst du ungefähr <b>15 Mbit/s Upload</b> – und dein Freund genauso viel Download.</li>
+        <li>Für <b>1440p mit 60 FPS</b> brauchst du ungefähr <b>15 Mbit/s Upload</b>, für <b>1080p mit 60 FPS</b> etwa <b>9 Mbit/s</b> – und dein Freund genauso viel Download.</li>
         <li>Unten im Stream siehst du live, was wirklich ankommt (z. B. <code>2560×1440 · 60 FPS · 14.2 Mbit/s</code>). Steht dort „CPU am Limit“, stell auf 1080p.</li>
         <li>Beim Teilen wählst du einen ganzen <b>Bildschirm</b> (bei mehreren Monitoren frei wählbar, der Hauptbildschirm ist vorausgewählt) oder ein einzelnes <b>Fenster</b>, z. B. nur dein Spiel oder einen Browser-Tab.</li>
         <li>Mit „Ton übertragen“ nimmt Windows den <b>ganzen PC-Sound</b> auf. Dein Freund hört sich dabei evtl. leise selbst – dann den Ton aus- oder dessen Lautstärke im Stream runterdrehen.</li>
