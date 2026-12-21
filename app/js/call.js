@@ -5,7 +5,7 @@ import { state, emit } from './state.js';
 import { settings, setSetting, onSetting } from './settings-store.js';
 import { sendCallLog } from './chat.js';
 import * as snd from './sounds.js';
-import { $, el, esc, icon, toast, avatarHTML, openModal, fmtDuration, toMs, userVolPct, setUserVolPct, volumeMenu } from './ui.js';
+import { $, el, esc, icon, toast, avatarHTML, openModal, fmtDuration, toMs, userVolPct, setUserVolPct, volumeMenu, callFullscreen, toggleSideChat } from './ui.js';
 import { desktop } from './desktop.js';
 import { inVoice, leaveVoice, renderVoiceRoomPanel } from './voice.js';
 
@@ -892,6 +892,7 @@ function buildStage() {
   const peer = state.friends.get(C.peer) || { uid: C.peer, displayName: '?' };
   C.stageEl = el(`<div class="call-stage">
     <div class="stage-top"><span class="cs-status"></span><span class="cs-timer"></span><div class="mh-spacer"></div>
+      <button class="icon-btn sm side-chat-btn" data-c="side-chat" title="Chat neben dem Stream ein/aus">${icon('message')}<span>Chat</span></button>
       <button class="icon-btn sm" data-c="fs" title="Vollbild">${icon('maximize')}</button></div>
     <div class="stage-main">
       <div class="tile screen-tile" data-tile="peer-screen" hidden>
@@ -939,8 +940,9 @@ function buildStage() {
     if (c === 'screen') openStreamDialog();
     if (c === 'hangup') hangup();
     if (c === 'add-people' && C) { const peer = C.peer; import('./groups.js').then(m => m.addPeopleFromDM(peer)); }
-    if (c === 'fs') toggleFs(C.stageEl);
-    if (c === 'tile-fs') toggleFs(e.target.closest('.tile'));
+    if (c === 'side-chat') toggleSideChat();
+    if (c === 'fs') callFullscreen(C.stageEl);
+    if (c === 'tile-fs') tileFs(e.target.closest('.tile'));
     if (c === 'close-stream' || c === 'watch-stream') {
       C.streamHidden = c === 'close-stream';
       if (C.streamHidden && document.fullscreenElement?.dataset?.tile === 'peer-screen') document.exitFullscreen().catch(() => {});
@@ -963,7 +965,7 @@ function buildStage() {
     if (!t || e.target.closest('button, input, label, .tile-tools')) return;
     focusTile(C.stageEl, t);
   });
-  C.stageEl.addEventListener('dblclick', e => { const t = e.target.closest('.screen-tile'); if (t) toggleFs(t); });
+  C.stageEl.addEventListener('dblclick', e => { const t = e.target.closest('.screen-tile'); if (t) tileFs(t); });
   C.stageEl.addEventListener('input', e => {
     if (e.target.dataset.c === 'pvol') { C.peerVol = e.target.value / 100; setUserVolPct(C.peer, Number(e.target.value)); }
     if (e.target.dataset.c === 'svol') C.streamVol = e.target.value / 100;
@@ -991,9 +993,11 @@ export function focusTile(stage, t) {
   main.classList.toggle('focus-mode', on);
 }
 
-function toggleFs(elm) {
-  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-  else elm?.requestFullscreen?.().catch(() => {});
+// Vollbild für einen Bildschirm: im Chat groß nach vorne + Vollbild mit Chat daneben
+function tileFs(t) {
+  if (!t || !C) return;
+  if (!document.fullscreenElement && t.closest('.chat-col') && t.classList.contains('screen-tile') && !t.classList.contains('focused')) focusTile(C.stageEl, t);
+  callFullscreen(C.stageEl, t);
 }
 
 async function updateStats() {

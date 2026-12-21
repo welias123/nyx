@@ -987,3 +987,42 @@ img, video { -webkit-user-drag: none; }
 .an-card > .an-game { display: grid; flex-direction: initial; }
 .an-card .avatar { flex: none; }
 .act-card .act-txt { flex: 1; align-items: flex-start; text-align: left; }
+
+/* ===== 1.3.1: Chat neben dem Stream (wie bei Discord) ===== */
+.side-chat-btn { display: inline-flex; align-items: center; gap: 6px; width: auto !important; padding: 0 10px; font-size: 12.5px; font-weight: 600; }
+.side-chat-btn span { line-height: 1; }
+body:not(.nsc) .side-chat-btn { color: var(--accent-l); background: rgba(var(--accent-rgb), .18); }
+/* Knopf nur, wenn gestreamt wird (und bei Server-Sprachkanälen nicht, die haben keinen Chat) */
+.call-stage:not(:has(.stage-main.has-screen)) .side-chat-btn,
+.voice-room:not(:has(.screen-tile)) .side-chat-btn,
+.voice-room:not(.group-room) .side-chat-btn { display: none; }
+
+/* Layout: Stream links, Chat rechts */
+body:not(.nsc) .chat-col:is(:has(> #call-slot .stage-main.has-screen), :has(> .gcall-slot.on .screen-tile)) {
+  display: grid; grid-template-columns: minmax(0, 1fr) clamp(290px, 25vw, 400px); grid-template-rows: auto auto minmax(0, 1fr) auto auto;
+}
+body:not(.nsc) .chat-col:is(:has(> #call-slot .stage-main.has-screen), :has(> .gcall-slot.on .screen-tile)) > .chat-head { grid-column: 1 / -1; grid-row: 1; }
+body:not(.nsc) .chat-col:is(:has(> #call-slot .stage-main.has-screen), :has(> .gcall-slot.on .screen-tile)) > #ring-slot { grid-column: 1 / -1; grid-row: 2; }
+body:not(.nsc) .chat-col:is(:has(> #call-slot .stage-main.has-screen), :has(> .gcall-slot.on .screen-tile)) > :is(#call-slot, .gcall-slot) {
+  grid-column: 1; grid-row: 3 / 6; min-height: 0; height: auto; display: flex; flex-direction: column; border-bottom: 0; box-shadow: 1px 0 0 var(--line2);
+}
+body:not(.nsc) .chat-col:is(:has(> #call-slot .stage-main.has-screen), :has(> .gcall-slot.on .screen-tile)) > #call-slot > .call-stage { flex: 1; height: auto; max-height: none; border-bottom: 0; }
+body:not(.nsc) .chat-col:is(:has(> #call-slot .stage-main.has-screen), :has(> .gcall-slot.on .screen-tile)) > .gcall-slot > .voice-room { flex: 1; }
+body:not(.nsc) .chat-col:is(:has(> #call-slot .stage-main.has-screen), :has(> .gcall-slot.on .screen-tile)) > .messages { grid-column: 2; grid-row: 3; min-height: 0; background: rgba(255,255,255,.012); }
+body:not(.nsc) .chat-col:is(:has(> #call-slot .stage-main.has-screen), :has(> .gcall-slot.on .screen-tile)) > .typing-line { grid-column: 2; grid-row: 4; }
+body:not(.nsc) .chat-col:is(:has(> #call-slot .stage-main.has-screen), :has(> .gcall-slot.on .screen-tile)) > .composer { grid-column: 2; grid-row: 5; margin-left: 12px; margin-right: 12px; }
+body:not(.nsc) .chat-col:is(:has(> #call-slot .stage-main.has-screen), :has(> .gcall-slot.on .screen-tile)) > .messages .msg-intro { display: none; }
+
+/* Vollbild mit Chat: die ganze Chat-Spalte füllt den Bildschirm */
+.chat-col.fs-col { position: fixed; inset: 0; z-index: 60; background: var(--bg0); }
+.chat-col.fs-col > .chat-head, .chat-col.fs-col > #ring-slot { display: none; }
+.chat-col.fs-col > :is(#call-slot, .gcall-slot) { flex: 1; min-height: 0; height: auto; display: flex; flex-direction: column; }
+.chat-col.fs-col > #call-slot > .call-stage { flex: 1; height: auto; max-height: none; }
+.chat-col.fs-col > .gcall-slot > .voice-room { flex: 1; }
+/* Chat aus oder kein Stream: im Vollbild nur der Anruf */
+body.nsc .chat-col.fs-col > :not(#call-slot, .gcall-slot),
+.chat-col.fs-col:not(:has(> #call-slot .stage-main.has-screen, > .gcall-slot.on .screen-tile)) > :not(#call-slot, .gcall-slot) { display: none; }
+/* Während Chat neben dem Stream: Profil-/Mitglieder-Leiste rechts ausblenden, damit der Stream Platz hat */
+body:not(.nsc) .chat-wrap.with-profile:is(:has(> .chat-col > #call-slot .stage-main.has-screen), :has(> .chat-col > .gcall-slot.on .screen-tile)) { grid-template-columns: 1fr 0; }
+/* Vollbild: Titelleiste weg, damit oben nichts überdeckt wird */
+body:has(.chat-col.fs-col) #titlebar { display: none; }

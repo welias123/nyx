@@ -8,7 +8,7 @@ import { settings, onSetting } from './settings-store.js';
 import { callState, getMic, level, micShouldBeOn, setEncoding, preferH264, boostSdp, openStreamPicker, inCall, hangupIfAny, toggleMute, toggleDeaf } from './call.js';
 import { can, profileOf, nameIn, ensureProfile, openVoiceChannel } from './servers.js';
 import * as snd from './sounds.js';
-import { $, el, esc, icon, toast, avatarHTML, fmtDuration, volumeMenu } from './ui.js';
+import { $, el, esc, icon, toast, avatarHTML, fmtDuration, volumeMenu, callFullscreen, toggleSideChat } from './ui.js';
 
 const me = () => state.user?.uid;
 const KINDS = ['audio', 'cam', 'screen', 'screenAudio'];
@@ -453,6 +453,7 @@ function buildStage() {
       <span class="vr-status"></span>
       <div class="mh-spacer"></div>
       <button class="icon-btn" data-vr="invite" title="${V.group ? 'Freunde in den Anruf holen' : 'Leute einladen'}">${icon('userPlus')}</button>
+      <button class="icon-btn side-chat-btn" data-vr="side-chat" title="Chat neben dem Stream ein/aus">${icon('message')}<span>Chat</span></button>
       <button class="icon-btn" data-vr="fs" title="Vollbild">${icon('maximize')}</button>
     </header>
     <div class="vr-body">
@@ -477,11 +478,12 @@ function buildStage() {
     if (a === 'leave') leaveVoice();
     if (a === 'menu') $('.app-shell')?.classList.toggle('show-sidebar');
     if (a === 'invite' && V) { if (V.group) (await import('./groups.js')).addPeopleToGroup(V.sid); else (await import('./servers.js')).openInviteDialog(V.sid); }
-    if (a === 'fs') toggleFs(V.stageEl);
+    if (a === 'side-chat') toggleSideChat();
+    if (a === 'fs') callFullscreen(V.stageEl);
     const w = e.target.closest('[data-watch]')?.dataset.watch;
     if (w) watchStream(w);
     if (e.target.closest('[data-unwatch]')) stopWatching();
-    if (e.target.closest('[data-tfs]')) toggleFs(e.target.closest('.tile'));
+    if (e.target.closest('[data-tfs]')) callFullscreen(V.stageEl, e.target.closest('.tile'));
     const av = e.target.closest('[data-prof]')?.dataset.prof;
     if (av && V) { if (V.group) (await import('./profile.js')).openProfile(av, {}); else (await import('./servers.js')).openMemberProfile(V.sid, av); }
   });
@@ -495,7 +497,7 @@ function buildStage() {
       applyOutput();
     } });
   });
-  V.stageEl.addEventListener('dblclick', e => { const t = e.target.closest('.screen-tile'); if (t) toggleFs(t); });
+  V.stageEl.addEventListener('dblclick', e => { const t = e.target.closest('.screen-tile'); if (t) callFullscreen(V.stageEl, t); });
   V.stageEl.addEventListener('input', e => {
     const u = e.target.dataset.uvol;
     if (u) { localStorage.setItem(`nyx.uvol.${u}`, e.target.value); applyOutput(); }
@@ -503,10 +505,6 @@ function buildStage() {
   });
 }
 
-function toggleFs(elm) {
-  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-  else elm?.requestFullscreen?.().catch(() => {});
-}
 
 function tile(key, html, parent) {
   let t = V.tiles.get(key);

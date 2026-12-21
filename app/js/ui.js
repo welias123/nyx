@@ -288,3 +288,26 @@ export function volumeMenu(evt, { uid, name, onChange }) {
   range.addEventListener('input', () => apply(Number(range.value)));
   p.querySelector('[data-uvol-reset]').addEventListener('click', () => apply(100));
 }
+
+// ---------- 1.3.1: Chat neben dem Stream (wie bei Discord) ----------
+// Beim Streamen rückt der Chat rechts neben den Stream – auch im Vollbild. Der Knopf blendet ihn ein/aus.
+const SIDE_KEY = 'nyx.sideChat';
+export const sideChatOn = () => localStorage.getItem(SIDE_KEY) !== '0';
+const applySideChat = () => document.body.classList.toggle('nsc', !sideChatOn());
+applySideChat();
+export function toggleSideChat() {
+  localStorage.setItem(SIDE_KEY, sideChatOn() ? '0' : '1');
+  applySideChat();
+}
+// Vollbild für Anrufe: Ist der Anruf in einem Chat, wird die ganze Chat-Spalte (Stream + Chat) zum Vollbild.
+// So bleiben Chat, Emoji-Auswahl, Menüs und Hinweise sichtbar. Sonst (Server-Sprachkanal) wie bisher.
+export function callFullscreen(stageEl, fallback) {
+  if (document.fullscreenElement) { document.exitFullscreen().catch(() => {}); return; }
+  const col = stageEl?.closest('.chat-col');
+  if (!col) { (fallback || stageEl)?.requestFullscreen?.().catch(() => {}); return; }
+  col.classList.add('fs-col');
+  document.documentElement.requestFullscreen().catch(() => col.classList.remove('fs-col'));
+}
+document.addEventListener('fullscreenchange', () => {
+  if (!document.fullscreenElement) document.querySelectorAll('.fs-col').forEach(c => c.classList.remove('fs-col'));
+});
