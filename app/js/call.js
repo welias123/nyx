@@ -20,8 +20,10 @@ export const FPS = [30, 60, 120, 240];
 // Mbit/s bei 30/60/120/240 FPS – mehr Bilder pro Sekunde brauchen mehr Upload
 const BITRATE = { 720: [3.5, 5, 8, 12], 1080: [6, 9, 14, 20], 1440: [10, 16, 25, 35], source: [14, 24, 35, 50] };
 export const nearestFps = f => FPS.reduce((a, b) => (Math.abs(b - f) < Math.abs(a - f) ? b : a), 60);
-// Bewegt sich nichts auf dem Bildschirm, schickt Windows kaum neue Bilder – dann nicht "1 FPS" anzeigen, sondern ehrlich "Standbild"
-const fpsTxt = (fps, mbps) => fps <= 2 ? 'Standbild – nichts bewegt sich' : `${fps} FPS · ${mbps} Mbit/s`;
+// Kommen kaum Bilder an, gibt es zwei Gründe: Es bewegt sich wirklich nichts (das meldet der Sender mit) – oder die Verbindung hakt.
+// still: true = Sender sagt Standbild, false = Sender sagt Bewegung, undefined = unbekannt
+export const fpsTxt = (fps, mbps, still) => fps > 2 ? `${fps} FPS · ${mbps} Mbit/s`
+  : still === true ? 'Standbild – nichts bewegt sich' : still === false ? '⚠ Bild hakt – Verbindung zu langsam' : 'Standbild oder Verbindung hakt';
 
 export function qualityOf(resKey = settings.streamRes, fps = settings.streamFps) {
   const r = RESOLUTIONS.find(x => x.key === resKey) || RESOLUTIONS[2];
@@ -34,7 +36,7 @@ export const uploadNeed = q => Math.ceil((q.br / 1e6) * 1.25);
 
 export const callState = { muted: localStorage.getItem('nyx.muted') === '1', deaf: localStorage.getItem('nyx.deaf') === '1' };
 let C = null;             // aktueller Anruf
-if (emulator) window.__nyxDebug = { get call() { return C; } }; // nur im lokalen Testmodus
+if (emulator) window.__nyxDebug = { get call() { return C; }, startScreen: (s, q) => startScreen(s, q) }; // nur im lokalen Testmodus
 let incomingUnsub = null;
 const incomingUI = new Map();
 let pttDown = false;
@@ -194,6 +196,7 @@ function onRemoteTrack(e, pc) {
     C.audioEl.srcObject = ms;
     try { const src = C.mic.ctx.createMediaStreamSource(ms); C.peerAnalyser = C.mic.ctx.createAnalyser(); C.peerAnalyser.fftSize = 512; src.connect(C.peerAnalyser); } catch {}
   }
+  if (kind === 'screen' || kind === 'screenAudio') smoothReceiver(e.receiver || e.transceiver?.receiver);
   if (kind === 'screenAudio') C.screenAudioEl.srcObject = ms;
   if (kind === 'cam') C.stageEl.querySelector('[data-tile="peer"] video').srcObject = ms;
   if (kind === 'screen') C.stageEl.querySelector('[data-tile="peer-screen"] video').srcObject = ms;
@@ -221,7 +224,7 @@ function sendState() {
   if (C?.dc?.readyState !== 'open') return;
   C.dc.send(JSON.stringify({
     t: 'state', mic: micShouldBeOn(), deaf: callState.deaf, cam: !!C.cam, screen: !!C.screen,
-    q: C.screen ? `${C.screenQ.label} · ${C.screenQ.fps} FPS` : null,
+    q: C.screen ? `${C.screenQ.label} · ${C.screenQ.fps} FPS` : null, still: C.screen ? !!C.screenStill : false,
   }));
 }
 
@@ -272,10 +275,11 @@ export function preferH264(tx) {
 
 // WebRTC startet normalerweise mit ~0,3 Mbit/s und regelt nur langsam hoch – ein 2K-Stream wäre
 // dann die ersten 10–20 Sekunden matschig. Diese Codec-Hinweise lassen ihn sofort mit hoher Bitrate starten.
-const START_KBPS = 12000, MAX_KBPS = 60000;
+// Untergrenze: Steht das Bild eine Weile still (Menü, Ladebildschirm), soll die Leitung danach nicht bei fast 0 neu anfangen müssen
+const START_KBPS = 8000, MIN_KBPS = 2500, MAX_KBPS = 60000;
 export function boostSdp(desc) {
   if (!desc?.sdp) return desc;
-  const extra = `x-google-start-bitrate=${START_KBPS};x-google-max-bitrate=${MAX_KBPS}`;
+  const extra = `x-google-start-bitrate=${START_KBPS};x-google-min-bitrate=${MIN_KBPS};x-google-max-bitrate=${MAX_KBPS}`;
   const sdp = desc.sdp.split(/\r\n(?=m=)/).map(sec => {
     if (!sec.startsWith('m=video')) return sec;
     const pts = [...sec.matchAll(/^a=rtpmap:(\d+) (VP8|VP9|H264|AV1)\//gm)].map(m => m[1]);
@@ -289,10 +293,61 @@ export function boostSdp(desc) {
   return { type: desc.type, sdp };
 }
 
+// ---------- Stabiler Stream ----------
+// Kommt beim Zuschauer Paketverlust an, ist der Upload voll: Dann die Bitrate etwas unter das stellen, was die Leitung
+// wirklich schafft. So pumpt der Stream nicht ständig zwischen scharf und matschig/ruckelig, und es bleibt Upload
+// zum Zocken übrig. Läuft es wieder sauber, geht es Schritt für Schritt zurück nach oben. Die Auflösung bleibt immer.
+export const newBwGuard = q => ({ q, cap: q.br, good: 0, last: 0, bytes: null, t: 0, sent: null, lost: null, ceil: 0, ceilAt: 0 });
+async function setMaxBitrate(sender, br) {
+  try { const p = sender.getParameters(); if (!p.encodings?.length) return; p.encodings[0].maxBitrate = br; await sender.setParameters(p); } catch {}
+}
+export async function guardScreenBitrate(sender, q, g) {
+  if (!sender?.track || !g || !q) return;
+  if (g.q !== q) Object.assign(g, newBwGuard(q));
+  let out, rin;
+  (await sender.getStats()).forEach(r => {
+    if (r.type === 'outbound-rtp' && r.kind === 'video') out = r;
+    if (r.type === 'remote-inbound-rtp' && r.kind === 'video') rin = r;
+  });
+  if (!out) return;
+  const now = Date.now();
+  let rate = 0;
+  if (g.bytes != null && out.timestamp > g.t) rate = (out.bytesSent - g.bytes) * 8 / ((out.timestamp - g.t) / 1000);
+  g.bytes = out.bytesSent; g.t = out.timestamp;
+  let loss = 0;
+  if (rin && g.lost != null && out.packetsSent > g.sent) loss = Math.max(0, rin.packetsLost - g.lost) / (out.packetsSent - g.sent);
+  if (rin) { g.lost = rin.packetsLost; g.sent = out.packetsSent; }
+  // Nur echten Stau zählen: Verlust, während der Stream wirklich viel schickt (bei Standbild ist WLAN-Verlust egal)
+  const busy = rate > g.cap * 0.55 || out.qualityLimitationReason === 'bandwidth';
+  const floor = Math.max(1_500_000, q.br * 0.2);
+  if (loss > 0.03 && busy && rate > 0) {
+    g.good = 0;
+    g.ceil = g.ceil ? Math.min(g.ceil, rate) : rate; g.ceilAt = now; // hier war die Leitung voll – das merken
+    const target = Math.round(Math.max(floor, Math.min(q.br, rate * (loss > 0.08 ? 0.75 : 0.85))));
+    if (target < g.cap * 0.95 && now - g.last > 2000) { g.cap = target; g.last = now; await setMaxBitrate(sender, target); }
+  } else if (g.cap < q.br && loss < 0.01) {
+    if (g.ceil && now - g.ceilAt > 45000) g.ceil = 0; // nach 45 s ohne Stau wieder vorsichtig nach mehr schauen
+    let next = Math.min(q.br, Math.round(g.cap * 1.25));
+    if (g.ceil) next = Math.min(next, Math.round(g.ceil * 0.9)); // ruhig unter der bekannten Grenze bleiben
+    if (next > g.cap * 1.02 && ++g.good >= 5 && now - g.last > 5000) { g.good = 0; g.last = now; g.cap = next; await setMaxBitrate(sender, g.cap); }
+  } else g.good = 0;
+}
+export const guardNote = (g, q) => g && q && g.cap < q.br * 0.95 ? ` · an Upload angepasst (${Math.round(g.cap / 1e6)} Mbit/s)` : '';
+// Zuschauer: kleiner Puffer (~0,12 s) fängt kurze Internet-Schwankungen ab, statt dass das Bild hakt
+export function smoothReceiver(rcv) {
+  try { if (!rcv) return; if ('jitterBufferTarget' in rcv) rcv.jitterBufferTarget = 120; else if ('playoutDelayHint' in rcv) rcv.playoutDelayHint = 0.12; } catch {}
+}
+// Sender: Bewegt sich gerade wirklich nichts? (GPU-Aufnahme weiß das genau, sonst an den FPS erkennen)
+export function screenIsStill(track, outFps) {
+  const st = track?.nyxStats;
+  if (st) return performance.now() - st.lastFull > 1500;
+  return outFps != null ? outFps <= 2 : false;
+}
+
 function applyEncodings() {
   if (!C) return;
   if (C.cam) setEncoding(C.tx[1].sender, 2_500_000, 30, 'balanced', 1, 'low');
-  if (C.screen) setEncoding(C.tx[2].sender, C.screenQ.br, C.screenQ.fps, 'maintain-resolution', C.screenScale);
+  if (C.screen) setEncoding(C.tx[2].sender, C.bwGuard?.cap || C.screenQ.br, C.screenQ.fps, 'maintain-resolution', C.screenScale);
   setEncoding(C.tx[0].sender, 128_000, undefined);
 }
 
@@ -767,64 +822,41 @@ async function captureDesktop(src, q, audio) {
 export async function gpuScreenTrack(src, q) {
   const r = await desktop.gpucap.start({ x: src.pt.x, y: src.pt.y, h: q.key === 'source' ? 0 : q.h, fps: q.fps, cursor: true });
   if (!r?.url) { console.warn('GPU-Aufnahme nicht möglich:', r?.error); return null; }
-  const ac = new AbortController();
-  let res;
-  try { res = await fetch(r.url, { signal: ac.signal, cache: 'no-store' }); } catch (e) { desktop.gpucap.stop(); throw e; }
-  const reader = res.body.getReader();
+  // Die Bilder werden in einem eigenen Thread gelesen (capworker.js) – die Oberfläche bremst den Stream nicht mehr aus
+  const wk = new Worker(new URL('./capworker.js', import.meta.url));
   const gen = new MediaStreamTrackGenerator({ kind: 'video' });
   const writer = gen.writable.getWriter();
-  let stopped = false, last = null, pending = 0;
-  const hdr = new Uint8Array(16), dv = new DataView(hdr.buffer);
-  let hn = 0, frame = null, fn = 0, need = 0, w = 0, h = 0;
-  const cs = { primaries: 'bt709', transfer: 'bt709', matrix: 'bt709', fullRange: false };
-  const st = gen.nyxStats = { in: 0, out: 0, drop: 0 };
-  const push = vf => {
-    st.in++;
-    if (stopped || pending > 2) { st.drop++; vf.close(); return; }
-    st.out++;   // Encoder hängt hinterher → Bild auslassen statt stauen
-    pending++;
-    writer.write(vf).then(() => pending--, () => pending--);
+  const st = gen.nyxStats = { in: 0, out: 0, drop: 0, lastFull: performance.now() };
+  let stopped = false, pending = 0;
+  const ack = () => { try { wk.postMessage({ ack: 1 }); } catch {} };
+  const end = async () => {
+    if (stopped) return;
+    stopped = true; desktop.gpucap.stop();
+    setTimeout(() => wk.terminate(), 300);
+    try { await writer.close(); } catch {}
   };
-  const emit = type => {
-    const timestamp = Math.round(performance.now() * 1000);
-    if (type === 1) { if (last) push(new VideoFrame(last, { timestamp })); return; }
-    const vf = new VideoFrame(frame, { format: 'NV12', codedWidth: w, codedHeight: h, timestamp, colorSpace: cs });
-    try { last?.close(); } catch {}
-    last = vf.clone();
-    push(vf);
-  };
-  (async () => {
-    try {
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done || stopped) break;
-        let off = 0; const n = value.length;
-        while (off < n) {
-          if (!need) {
-            const take = Math.min(16 - hn, n - off);
-            hdr.set(value.subarray(off, off + take), hn); hn += take; off += take;
-            if (hn < 16) break;
-            hn = 0;
-            const type = dv.getInt32(4, true); w = dv.getInt32(8, true); h = dv.getInt32(12, true);
-            if (type === 1) { emit(1); continue; }
-            need = w * h * 3 / 2;
-            if (!frame || frame.length !== need) frame = new Uint8Array(need);
-            fn = 0;
-          } else {
-            const take = Math.min(need - fn, n - off);
-            frame.set(value.subarray(off, off + take), fn); fn += take; off += take;
-            if (fn === need) { need = 0; emit(0); }
-          }
-        }
+  const started = new Promise((resolve, reject) => {
+    wk.onmessage = e => {
+      const m = e.data || {};
+      if (m.frame) {
+        st.in++;
+        if (m.full) st.lastFull = performance.now();
+        if (stopped || pending > 2) { st.drop++; m.frame.close(); ack(); return; } // Encoder hängt hinterher → auslassen statt stauen
+        st.out++; pending++;
+        writer.write(m.frame).then(() => { pending--; ack(); }, () => { pending--; ack(); });
+        return;
       }
-    } catch {}
-    if (!stopped) { stopped = true; desktop.gpucap.stop(); try { last?.close(); } catch {} try { await writer.close(); } catch {} }
-  })();
+      if (m.started) resolve();
+      if (m.failed) { reject(new Error(m.error || 'GPU-Aufnahme')); }
+      if (m.end) end();
+    };
+    wk.onerror = e => { reject(new Error(e.message || 'Worker')); end(); };
+  });
+  wk.postMessage({ cmd: 'start', url: r.url });
+  try { await started; } catch (e) { stopped = true; desktop.gpucap.stop(); wk.terminate(); throw e; }
   const stop0 = gen.stop.bind(gen);
   gen.stop = () => {
-    if (stopped) return stop0();
-    stopped = true; ac.abort(); desktop.gpucap.stop();
-    try { last?.close(); } catch {}
+    if (!stopped) { stopped = true; try { wk.postMessage({ cmd: 'stop' }); } catch {} setTimeout(() => wk.terminate(), 300); desktop.gpucap.stop(); }
     stop0();
   };
   return gen;
@@ -864,7 +896,7 @@ async function startScreen(stream, q) {
   // Auf Zielauflösung herunterskalieren (Seitenverhältnis bleibt, nie hochskalieren)
   const st = vt.getSettings();
   const scale = st.width && st.height ? Math.max(1, st.width / q.w, st.height / q.h) : 1;
-  C.screen = stream; C.screenQ = q; C.screenScale = scale;
+  C.screen = stream; C.screenQ = q; C.screenScale = scale; C.bwGuard = newBwGuard(q); C.screenStill = false;
   await C.tx[2].sender.replaceTrack(vt);
   const at = stream.getAudioTracks()[0];
   await C.tx[3].sender.replaceTrack(at || null);
@@ -1025,17 +1057,20 @@ async function updateStats() {
       rep.forEach(r => {
         if (r.type === 'inbound-rtp' && r.kind === 'video') {
           const s = fmt(r, 'inS', 'bytesReceived');
-          C.stageEl.querySelector('[data-tile="peer-screen"] .stream-stats').textContent = s.w ? `${s.w}×${s.h} · ${fpsTxt(s.fps, s.mbps)}${codecInfo(rep, r, r.powerEfficientDecoder)}` : 'Warte auf Bild…';
+          C.stageEl.querySelector('[data-tile="peer-screen"] .stream-stats').textContent = s.w ? `${s.w}×${s.h} · ${fpsTxt(s.fps, s.mbps, C.remoteState.still)}${codecInfo(rep, r, r.powerEfficientDecoder)}` : 'Warte auf Bild…';
         }
       });
     }
     if (C.screen) {
+      await guardScreenBitrate(C.tx[2].sender, C.screenQ, C.bwGuard).catch(() => {});
       const rep = await C.tx[2].sender.getStats();
       rep.forEach(r => {
         if (r.type === 'outbound-rtp' && r.kind === 'video') {
           const s = fmt(r, 'outS', 'bytesSent');
           const lim = { cpu: ' · ⚠ CPU am Limit', bandwidth: ' · ⚠ Internet am Limit' }[s.lim] || '';
-          C.stageEl.querySelector('[data-tile="my-screen"] .stream-stats').textContent = s.w ? `${s.w}×${s.h} · ${fpsTxt(s.fps, s.mbps)}${codecInfo(rep, r, r.powerEfficientEncoder)}${lim}` : 'Startet…';
+          const still = screenIsStill(C.screen.getVideoTracks()[0], s.fps);
+          if (still !== C.screenStill) { C.screenStill = still; sendState(); }
+          C.stageEl.querySelector('[data-tile="my-screen"] .stream-stats').textContent = s.w ? `${s.w}×${s.h} · ${fpsTxt(s.fps, s.mbps, still)}${codecInfo(rep, r, r.powerEfficientEncoder)}${lim}${guardNote(C.bwGuard, C.screenQ)}` : 'Startet…';
         }
       });
     }

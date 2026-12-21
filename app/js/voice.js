@@ -5,7 +5,7 @@ import { rtdb, ref, onValue, set, remove, onDisconnect, push, rtdbUpdate, emulat
 import { iceServers } from './firebase-config.js';
 import { state, emit, on, setCleanup } from './state.js';
 import { settings, onSetting } from './settings-store.js';
-import { callState, getMic, level, micShouldBeOn, setEncoding, preferH264, boostSdp, openStreamPicker, inCall, hangupIfAny, toggleMute, toggleDeaf } from './call.js';
+import { callState, getMic, level, micShouldBeOn, setEncoding, preferH264, boostSdp, openStreamPicker, fpsTxt, newBwGuard, guardScreenBitrate, guardNote, smoothReceiver, screenIsStill, inCall, hangupIfAny, toggleMute, toggleDeaf } from './call.js';
 import { can, profileOf, nameIn, ensureProfile, openVoiceChannel } from './servers.js';
 import * as snd from './sounds.js';
 import { $, el, esc, icon, toast, avatarHTML, fmtDuration, volumeMenu, callFullscreen, toggleSideChat } from './ui.js';
@@ -25,7 +25,6 @@ const userVol = uid => Number(localStorage.getItem(`nyx.uvol.${uid}`) ?? 100) / 
 
 // ================= Wer ist in welchem Sprachkanal (für die Kanalliste) =================
 // Bewegt sich nichts auf dem Bildschirm, schickt Windows kaum neue Bilder – dann nicht "1 FPS" anzeigen, sondern ehrlich "Standbild"
-const fpsTxt = (fps, mbps) => fps <= 2 ? 'Standbild – nichts bewegt sich' : `${fps} FPS · ${mbps} Mbit/s`;
 
 export function watchVoiceChannels(sid) {
   if (!rtdb) return () => {};
@@ -114,7 +113,7 @@ function entry() {
   return {
     sid: V.sid, sess: V.sess, name: state.me?.displayName || '', t: V.joinedAt,
     mic: micOn(), deaf: callState.deaf, cam: !!V.cam, screen: !!V.screen,
-    q: V.screen ? `${V.screenQ.label} · ${V.screenQ.fps} FPS` : null, watch: V.watching || null,
+    q: V.screen ? `${V.screenQ.label} · ${V.screenQ.fps} FPS` : null, watch: V.watching || null, still: V.screen ? !!V.screenStill : false,
   };
 }
 let pushT = 0;
@@ -303,6 +302,7 @@ function onTrack(v, p, pc, e) {
     p.audioEl.srcObject = ms;
     try { const src = v.mic.ctx.createMediaStreamSource(ms); p.analyser = v.mic.ctx.createAnalyser(); p.analyser.fftSize = 512; src.connect(p.analyser); } catch {}
   }
+  if (kind === 'screen' || kind === 'screenAudio') smoothReceiver(e.receiver || e.transceiver?.receiver);
   if (kind === 'screenAudio') p.screenAudioEl.srcObject = ms;
   applyOutput();
   renderStage();
@@ -323,7 +323,7 @@ function applyEncodings(p) {
   if (!V || p.tx.length < 4) return;
   setEncoding(p.tx[0].sender, V.bitrate, undefined);
   if (V.cam) setEncoding(p.tx[1].sender, 1_500_000, 30, 'balanced', 1, 'low');
-  if (p.sendingScreen) setEncoding(p.tx[2].sender, V.screenQ.br, V.screenQ.fps, 'maintain-resolution', V.screenScale);
+  if (p.sendingScreen) setEncoding(p.tx[2].sender, (p.bwGuard?.q === V.screenQ && p.bwGuard.cap) || V.screenQ.br, V.screenQ.fps, 'maintain-resolution', V.screenScale);
 }
 
 // Bildschirm nur an die senden, die auf "Stream ansehen" geklickt haben (spart Upload – wie bei Discord)
@@ -408,7 +408,7 @@ function startVoiceScreen(stream, q) {
   vt.contentHint = q.fps >= 60 ? 'motion' : 'detail';
   vt.onended = () => stopVoiceScreen();
   const st = vt.getSettings();
-  V.screen = stream; V.screenQ = q;
+  V.screen = stream; V.screenQ = q; V.screenStill = false;
   V.screenScale = st.width && st.height ? Math.max(1, st.width / q.w, st.height / q.h) : 1;
   for (const p of V.peers.values()) p.sendingScreen = false; // neu zuweisen
   updateScreenSenders();
@@ -674,11 +674,13 @@ async function statsLoop() {
           if (r.type !== 'inbound-rtp' || r.kind !== 'video') return;
           const s = fmt(r, 'in', 'bytesReceived', p.stats);
           const box = v.tiles.get(`w:${p.uid}`)?.querySelector('.stream-stats');
-          if (box) box.textContent = s.w ? `${s.w}×${s.h} · ${fpsTxt(s.fps, s.mbps)}${codec(rep, r, r.powerEfficientDecoder)}` : 'Warte auf Bild…';
+          if (box) box.textContent = s.w ? `${s.w}×${s.h} · ${fpsTxt(s.fps, s.mbps, v.parts.get(p.uid)?.still)}${codec(rep, r, r.powerEfficientDecoder)}` : 'Warte auf Bild…';
         });
       }
     }
     if (v.screen) {
+      // Jede Verbindung zu einem Zuschauer bekommt ihre eigene Bitrate-Anpassung
+      for (const x of v.peers.values()) if (x.sendingScreen && x.state === 'connected') await guardScreenBitrate(x.tx[2].sender, v.screenQ, x.bwGuard ||= newBwGuard(v.screenQ)).catch(() => {});
       const p = [...v.peers.values()].find(x => x.sendingScreen);
       const box = v.tiles.get('m:me')?.querySelector('.stream-stats');
       const viewers = [...v.parts.values()].filter(e => e.watch === me()).length;
@@ -688,7 +690,9 @@ async function statsLoop() {
           if (r.type !== 'outbound-rtp' || r.kind !== 'video') return;
           const s = fmt(r, 'out', 'bytesSent', p.stats);
           const lim = { cpu: ' · ⚠ CPU am Limit', bandwidth: ' · ⚠ Internet am Limit' }[s.lim] || '';
-          box.textContent = `${viewers} ${viewers === 1 ? 'Zuschauer' : 'Zuschauer'} · ${s.w ? `${s.w}×${s.h} · ${fpsTxt(s.fps, s.mbps)}${codec(rep, r, r.powerEfficientEncoder)}${lim}` : 'Startet…'}`;
+          const still = screenIsStill(v.screen.getVideoTracks()[0], s.fps);
+          if (still !== v.screenStill) { v.screenStill = still; pushEntry(); }
+          box.textContent = `${viewers} ${viewers === 1 ? 'Zuschauer' : 'Zuschauer'} · ${s.w ? `${s.w}×${s.h} · ${fpsTxt(s.fps, s.mbps, still)}${codec(rep, r, r.powerEfficientEncoder)}${lim}${guardNote(p.bwGuard, v.screenQ)}` : 'Startet…'}`;
         });
       } else if (box) box.textContent = 'Noch niemand schaut zu';
     }
