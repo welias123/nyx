@@ -276,7 +276,7 @@ export function preferH264(tx) {
 // WebRTC startet normalerweise mit ~0,3 Mbit/s und regelt nur langsam hoch – ein 2K-Stream wäre
 // dann die ersten 10–20 Sekunden matschig. Diese Codec-Hinweise lassen ihn sofort mit hoher Bitrate starten.
 // Untergrenze: Steht das Bild eine Weile still (Menü, Ladebildschirm), soll die Leitung danach nicht bei fast 0 neu anfangen müssen
-const START_KBPS = 8000, MIN_KBPS = 2500, MAX_KBPS = 60000;
+const START_KBPS = 12000, MIN_KBPS = 2500, MAX_KBPS = 60000;
 export function boostSdp(desc) {
   if (!desc?.sdp) return desc;
   const extra = `x-google-start-bitrate=${START_KBPS};x-google-min-bitrate=${MIN_KBPS};x-google-max-bitrate=${MAX_KBPS}`;
@@ -822,41 +822,65 @@ async function captureDesktop(src, q, audio) {
 export async function gpuScreenTrack(src, q) {
   const r = await desktop.gpucap.start({ x: src.pt.x, y: src.pt.y, h: q.key === 'source' ? 0 : q.h, fps: q.fps, cursor: true });
   if (!r?.url) { console.warn('GPU-Aufnahme nicht möglich:', r?.error); return null; }
-  // Die Bilder werden in einem eigenen Thread gelesen (capworker.js) – die Oberfläche bremst den Stream nicht mehr aus
-  const wk = new Worker(new URL('./capworker.js', import.meta.url));
+  const ac = new AbortController();
+  let res;
+  try { res = await fetch(r.url, { signal: ac.signal, cache: 'no-store' }); } catch (e) { desktop.gpucap.stop(); throw e; }
+  const reader = res.body.getReader();
   const gen = new MediaStreamTrackGenerator({ kind: 'video' });
   const writer = gen.writable.getWriter();
+  let stopped = false, last = null, pending = 0;
+  const hdr = new Uint8Array(16), dv = new DataView(hdr.buffer);
+  let hn = 0, frame = null, fn = 0, need = 0, w = 0, h = 0;
+  const cs = { primaries: 'bt709', transfer: 'bt709', matrix: 'bt709', fullRange: false };
   const st = gen.nyxStats = { in: 0, out: 0, drop: 0, lastFull: performance.now() };
-  let stopped = false, pending = 0;
-  const ack = () => { try { wk.postMessage({ ack: 1 }); } catch {} };
-  const end = async () => {
-    if (stopped) return;
-    stopped = true; desktop.gpucap.stop();
-    setTimeout(() => wk.terminate(), 300);
-    try { await writer.close(); } catch {}
+  const push = vf => {
+    st.in++;
+    if (stopped || pending > 2) { st.drop++; vf.close(); return; }
+    st.out++;   // Encoder hängt hinterher → Bild auslassen statt stauen
+    pending++;
+    writer.write(vf).then(() => pending--, () => pending--);
   };
-  const started = new Promise((resolve, reject) => {
-    wk.onmessage = e => {
-      const m = e.data || {};
-      if (m.frame) {
-        st.in++;
-        if (m.full) st.lastFull = performance.now();
-        if (stopped || pending > 2) { st.drop++; m.frame.close(); ack(); return; } // Encoder hängt hinterher → auslassen statt stauen
-        st.out++; pending++;
-        writer.write(m.frame).then(() => { pending--; ack(); }, () => { pending--; ack(); });
-        return;
+  const emit = type => {
+    const timestamp = Math.round(performance.now() * 1000);
+    if (type === 1) { if (last) push(new VideoFrame(last, { timestamp })); return; }
+    const vf = new VideoFrame(frame, { format: 'NV12', codedWidth: w, codedHeight: h, timestamp, colorSpace: cs });
+    st.lastFull = performance.now();
+    try { last?.close(); } catch {}
+    last = vf.clone();
+    push(vf);
+  };
+  (async () => {
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done || stopped) break;
+        let off = 0; const n = value.length;
+        while (off < n) {
+          if (!need) {
+            const take = Math.min(16 - hn, n - off);
+            hdr.set(value.subarray(off, off + take), hn); hn += take; off += take;
+            if (hn < 16) break;
+            hn = 0;
+            const type = dv.getInt32(4, true); w = dv.getInt32(8, true); h = dv.getInt32(12, true);
+            if (type === 1) { emit(1); continue; }
+            need = w * h * 3 / 2;
+            if (!frame || frame.length !== need) frame = new Uint8Array(need);
+            fn = 0;
+          } else {
+            const take = Math.min(need - fn, n - off);
+            frame.set(value.subarray(off, off + take), fn); fn += take; off += take;
+            if (fn === need) { need = 0; emit(0); }
+          }
+        }
       }
-      if (m.started) resolve();
-      if (m.failed) { reject(new Error(m.error || 'GPU-Aufnahme')); }
-      if (m.end) end();
-    };
-    wk.onerror = e => { reject(new Error(e.message || 'Worker')); end(); };
-  });
-  wk.postMessage({ cmd: 'start', url: r.url });
-  try { await started; } catch (e) { stopped = true; desktop.gpucap.stop(); wk.terminate(); throw e; }
+    } catch {}
+    if (!stopped) { stopped = true; desktop.gpucap.stop(); try { last?.close(); } catch {} try { await writer.close(); } catch {} }
+  })();
   const stop0 = gen.stop.bind(gen);
   gen.stop = () => {
-    if (!stopped) { stopped = true; try { wk.postMessage({ cmd: 'stop' }); } catch {} setTimeout(() => wk.terminate(), 300); desktop.gpucap.stop(); }
+    if (stopped) return stop0();
+    stopped = true; ac.abort(); desktop.gpucap.stop();
+    try { last?.close(); } catch {}
     stop0();
   };
   return gen;
