@@ -28,15 +28,40 @@ export function initTitlebar() {
   // Update-Hinweise
   desktop.update.onStatus(({ status, version }) => {
     if (status === 'available') toast(`Update ${version || ''} wird heruntergeladen…`, 'info');
-    if (status === 'ready') showUpdateBanner(version);
+    if (status === 'ready') autoRestartForUpdate(version);
   });
 }
 
-function showUpdateBanner(version) {
-  if (document.querySelector('.update-banner')) return;
-  const b = el(`<div class="update-banner">${icon('sparkle')}<span>Update ${version || ''} ist bereit!</span>
-    <button class="btn primary sm">Jetzt neu starten</button><button class="icon-btn sm" title="Später">${icon('x')}</button></div>`);
-  b.querySelector('.btn').addEventListener('click', () => desktop.update.install());
-  b.querySelector('.icon-btn').addEventListener('click', () => b.remove());
+// Automatisch aktualisieren: Ist ein Update fertig geladen, startet Nyx nach 10 Sekunden von selbst neu
+// (still installiert, danach öffnet sich Nyx wieder). Nie mitten im Anruf, in der Lobby oder beim Streamen –
+// dann wartet es, bis man raus ist. „Später“ verschiebt um 30 Minuten.
+let pendingUpdate = null;
+async function isBusy() {
+  const [{ inCall }, { inVoice }] = await Promise.all([import('./call.js'), import('./voice.js')]);
+  return inCall() || inVoice();
+}
+export function autoRestartForUpdate(version, install = () => desktop.update.install(), busy = isBusy, countdown = 10) {
+  if (pendingUpdate) return;
+  const v = version ? ` ${version}` : '';
+  const b = el(`<div class="update-banner">${icon('sparkle')}<span class="ub-txt"></span>
+    <button class="btn primary sm ub-now">Jetzt neu starten</button><button class="btn ghost sm ub-later">Später</button></div>`);
+  const txt = b.querySelector('.ub-txt');
+  let left = countdown, done = false;
+  const stop = () => { clearInterval(pendingUpdate?.timer); b.remove(); };
+  const go = () => { if (done) return; done = true; stop(); txt.textContent = 'Update wird installiert…'; install(); };
+  b.querySelector('.ub-now').addEventListener('click', go);
+  b.querySelector('.ub-later').addEventListener('click', () => {
+    stop(); pendingUpdate = null;
+    setTimeout(() => autoRestartForUpdate(version, install, busy, countdown), 30 * 60 * 1000);
+  });
+  const tick = async () => {
+    if (done) return;
+    if (await busy().catch(() => false)) { left = countdown; txt.textContent = `Update${v} ist bereit – Nyx startet automatisch neu, sobald du aufgelegt hast.`; return; }
+    if (left <= 0) return go();
+    txt.textContent = `Update${v} wird installiert – Nyx startet in ${left} s neu`;
+    left--;
+  };
+  pendingUpdate = { version, timer: setInterval(tick, 1000) };
   document.body.appendChild(b);
+  tick();
 }

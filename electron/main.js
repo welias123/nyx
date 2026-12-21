@@ -358,7 +358,8 @@ function setupIpc() {
   ipcMain.handle('update:check', () => checkUpdates(true));
   ipcMain.on('update:install', () => {
     quitting = true;
-    try { require('electron-updater').autoUpdater.quitAndInstall(); } catch { app.quit(); }
+    // still installieren (kein Installer-Fenster) und Nyx danach von selbst wieder starten
+    try { require('electron-updater').autoUpdater.quitAndInstall(true, true); } catch { app.quit(); }
   });
 }
 
@@ -444,7 +445,7 @@ app.whenReady().then(() => {
   setupHotkeys();
   if (process.argv.includes('--hidden')) win.once('ready-to-show', () => win.hide());
   setTimeout(() => checkUpdates(false), 8000);
-  setInterval(() => checkUpdates(false), 2 * 60 * 60 * 1000);
+  setInterval(() => checkUpdates(false), 30 * 60 * 1000); // alle 30 Minuten nach Updates schauen
 });
 
 app.on('before-quit', () => { quitting = true; });
