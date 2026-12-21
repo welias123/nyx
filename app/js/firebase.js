@@ -2,7 +2,14 @@ import { firebaseConfig } from './firebase-config.js';
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js';
 import { getAuth, connectAuthEmulator } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js';
 import { getFirestore, connectFirestoreEmulator } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
-import { getDatabase, connectDatabaseEmulator } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js';
+import { getDatabase, connectDatabaseEmulator, forceWebSockets } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js';
+
+// Echtzeit-Datenbank (Online-Status, Lobbys, Gruppenanrufe) immer über WebSocket verbinden.
+// Wurde Nyx einmal mitten im Verbindungsaufbau beendet (z. B. beim Update), merkt sich Firebase
+// "WebSocket hat nicht geklappt" und versucht danach einen Ersatzweg, den Nyx aus Sicherheitsgründen
+// blockiert – dann kam nie eine Verbindung zustande (alle "offline", niemand in der Lobby, kein Ton).
+try { localStorage.removeItem('firebase:previous_websocket_failure'); } catch {}
+forceWebSockets();
 
 // Testmodus: "npm run dev:emu" startet Nyx mit dem lokalen Firebase-Emulator statt dem echten Projekt
 export const emulator = new URLSearchParams(location.search).has('emulator');
