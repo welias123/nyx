@@ -91,7 +91,11 @@ export async function joinVoice(sid, cid) {
     onDisconnect(v.myRef).remove().then(() => set(v.myRef, entry())).catch(() => {});
   }));
   v.unsubs.push(on('micstate', applyMic), on('audio', () => { applyMic(); applyOutput(); }), on('channels', () => {
-    if (V === v && state.activeServer === v.sid && !state.channels.get(v.sid)?.has(v.cid)) { toast('Der Sprachkanal wurde gelöscht.', 'info'); leaveVoice(); }
+    // Nur rausgehen, wenn der Kanal wirklich gelöscht wurde – nicht, wenn die Kanalliste kurz neu lädt
+    const gone = () => { const m = state.channels.get(v.sid); return !!m && m.size > 0 && !m.has(v.cid); };
+    if (V !== v || !gone()) return;
+    clearTimeout(v.goneT);
+    v.goneT = setTimeout(() => { if (V === v && gone()) { toast('Der Sprachkanal wurde gelöscht.', 'info'); leaveVoice(); } }, 4000);
   }));
   v.timers.push(setInterval(speakingLoop, 120), setInterval(statsLoop, 1000));
   applyMic();

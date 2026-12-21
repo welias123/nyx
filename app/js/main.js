@@ -3,7 +3,7 @@ import { auth, signOut, db, doc, onSnapshot } from './firebase.js';
 import { state, on, emit, runCleanup, pairId } from './state.js';
 import { startFriends, stopFriends, renderFriendsView } from './friends.js';
 import { openChat, startChatsListener, stopChatsListener, isUnread, isTypingIn } from './chat.js';
-import { startCallListener, stopCallListener, callState, toggleMute, toggleDeaf, currentPeer, hangupIfAny, renderVoicePanel, initCallHotkeys, incomingFrom } from './call.js';
+import { startCallListener, stopCallListener, callState, toggleMute, toggleDeaf, currentPeer, hangupIfAny, renderVoicePanel, initCallHotkeys, incomingFrom, rejoinFor } from './call.js';
 import { openSettings } from './settings.js';
 import { startPresence, stopPresence, setMyPresence } from './presence.js';
 import { openProfile } from './profile.js';
@@ -189,6 +189,7 @@ function renderDMList() {
     const sub = ringing ? `${icon('phone')} Ruft dich an…`
       : typing ? '<span class="typing-dots"><i></i><i></i><i></i></span> schreibt…'
       : inCallWith === f.uid ? `${icon('phone')} Im Anruf`
+      : rejoinFor(f.uid) ? `${icon('phone')} Anruf läuft noch – beitreten`
       : esc(f.customStatus || '');
     return `<button class="dm-item ${state.activeChat === f.uid ? 'active' : ''} ${unread ? 'unread' : ''} ${ringing ? 'ringing' : ''}" data-chat="${f.uid}">
       ${avatarHTML(f, 34, { status: true })}

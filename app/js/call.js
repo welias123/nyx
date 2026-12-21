@@ -294,8 +294,11 @@ function applyEncodings() {
 }
 
 // ---------- Anrufen ----------
-export async function startCall(peerUid, withVideo = false) {
+export async function startCall(peerUid, withVideo = false, rejoinId = null) {
   if (C) { if (C.peer === peerUid) return; return toast('Du bist schon in einem Anruf.', 'warn'); }
+  // Läuft mit dieser Person noch ein Anruf, den man gerade verlassen hat? → wieder beitreten
+  const rj = rejoinFor(peerUid);
+  if (rj) { rejoinId = rj.id; clearRejoinable(rj); }
   const peer = state.friends.get(peerUid);
   if (!peer) return;
   if (inVoice()) await leaveVoice();
@@ -325,6 +328,7 @@ export async function startCall(peerUid, withVideo = false) {
       caller: state.user.uid, callee: peerUid,
       callerName: state.me.displayName, callerUsername: state.me.username,
       video: withVideo, status: 'ringing',
+      ...(rejoinId ? { rejoin: rejoinId } : {}),
       offer: { type: offer.type, sdp: offer.sdp },
       createdAt: serverTimestamp(),
     });
@@ -362,6 +366,58 @@ async function onCallDoc(d) {
   if (d.status === 'declined') { toast(`${peerName()} hat abgelehnt.`, 'info'); finish('declined'); }
   else if (d.status === 'busy') { toast(`${peerName()} ist gerade in einem anderen Anruf.`, 'info'); finish('busy'); }
   else if (d.status === 'ended' || d.status === 'missed') finish('ended');
+  else if (d.status === 'left' && d.leftBy !== state.user.uid && !C.alone) peerLeft();
+}
+
+// ---------- Verlassen & wieder beitreten (wie bei Discord) ----------
+// Legt jemand auf, während der andere noch drin ist, bleibt der Anruf 1 Minute offen.
+const REJOIN_MS = 60000;
+let rejoinable = null; // { id, ref, peer, until } – Anruf, den ICH verlassen habe
+
+function peerLeft() {
+  const c = C;
+  c.alone = true; c.status = 'waiting'; c.aloneUntil = Date.now() + REJOIN_MS;
+  try { c.pc?.close(); } catch {}
+  c.remoteState = { mic: true, deaf: false, cam: false, screen: false };
+  snd.leave();
+  toast(`${peerName()} hat den Anruf verlassen – kann aber noch 1 Minute lang zurückkommen.`, 'info', 5000);
+  c.timers.push(setTimeout(() => {
+    if (C !== c || !c.alone) return;
+    updateDoc(c.ref, { status: 'ended', endedAt: serverTimestamp() }).catch(() => {});
+    finish('ended');
+  }, REJOIN_MS));
+  renderStage(); renderVoicePanel(); emit('call');
+}
+
+export function rejoinFor(uid) {
+  return rejoinable && rejoinable.peer === uid && Date.now() < rejoinable.until ? rejoinable : null;
+}
+function setRejoinable(old) {
+  clearRejoinable();
+  const r = { id: old.id, ref: old.ref, peer: old.peer, until: Date.now() + REJOIN_MS };
+  r.unsub = onSnapshot(old.ref, s => { const d = s.data(); if (!d || d.status !== 'left') clearRejoinable(r); }, () => clearRejoinable(r));
+  r.timer = setTimeout(() => clearRejoinable(r), REJOIN_MS);
+  rejoinable = r;
+  emit('incoming'); emit('call');
+}
+function clearRejoinable(r = rejoinable) {
+  if (!r || rejoinable !== r) return;
+  rejoinable = null;
+  try { r.unsub?.(); } catch {}
+  clearTimeout(r.timer);
+  emit('incoming'); emit('call');
+}
+export function rejoinCall(uid) {
+  const r = rejoinFor(uid);
+  if (r) startCall(r.peer, false);
+}
+// Die andere Person kommt zurück → alten (leeren) Anruf schließen und den neuen direkt annehmen
+async function rejoinAccept(id, d) {
+  const old = C;
+  updateDoc(old.ref, { status: 'ended', endedAt: serverTimestamp() }).catch(() => {});
+  finish('rejoined');
+  await acceptCall(id, d, false);
+  snd.join();
 }
 
 // ---------- Eingehende Anrufe ----------
@@ -373,6 +429,7 @@ export function startCallListener() {
       if (ch.type === 'added') {
         const age = Date.now() - (toMs(d.createdAt) || Date.now());
         if (age > 50000) return;
+        if (C?.alone && d.caller === C.peer && d.rejoin === C.id) { rejoinAccept(ch.doc.id, d); return; }
         if (C) { updateDoc(ch.doc.ref, { status: 'busy' }).catch(() => {}); return; }
         showIncoming(ch.doc.id, d);
       }
@@ -506,6 +563,13 @@ async function acceptCall(id, d, withVideo) {
 export async function hangup() {
   if (!C) return;
   const c = C;
+  // Der andere ist noch drin → Anruf bleibt für ihn offen, ich kann 1 Minute lang zurück
+  if (c.startedAt && !c.alone && (c.status === 'connected' || c.status === 'reconnecting')) {
+    try { await updateDoc(c.ref, { status: 'left', leftBy: state.user.uid, leftAt: serverTimestamp() }); } catch {}
+    finish('left');
+    setRejoinable(c);
+    return;
+  }
   const status = c.role === 'caller' && !c.startedAt && c.status === 'ringing' ? 'missed' : 'ended';
   try { await updateDoc(c.ref, { status, endedAt: serverTimestamp() }); } catch {}
   finish(status);
@@ -527,8 +591,8 @@ function finish(reason) {
   c.audioEl.remove(); c.screenAudioEl.remove();
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
   c.stageEl?.remove();
-  if (c.startedAt) snd.leave();
-  if (c.role === 'caller' && reason !== 'error') {
+  if (c.startedAt && reason !== 'rejoined') snd.leave();
+  if ((c.role === 'caller' || c.alone) && !['error', 'left', 'rejoined'].includes(reason)) {
     sendCallLog(c.peer, { missed: !c.startedAt, duration: c.startedAt ? Date.now() - c.startedAt : 0 });
   }
   renderVoicePanel(); emit('call');
@@ -825,6 +889,7 @@ function toggleFs(elm) {
 }
 
 async function updateStats() {
+  if (C?.alone) { renderStage(); renderVoicePanel(); return; } // Countdown beim Warten
   if (!C?.pc) return;
   const tStage = C.stageEl.querySelector('.cs-timer');
   if (C.startedAt) tStage.textContent = fmtDuration(Date.now() - C.startedAt);
@@ -872,6 +937,7 @@ function statusText() {
   return {
     ringing: `Klingelt bei ${peerName()}…`, connecting: 'Verbinde…',
     connected: 'Verbunden', reconnecting: 'Verbindung wird wiederhergestellt…',
+    waiting: `${peerName()} hat verlassen – wartet noch ${Math.max(0, Math.ceil(((C.aloneUntil || 0) - Date.now()) / 1000))} s…`,
   }[C.status] || '';
 }
 
@@ -890,7 +956,7 @@ function renderStage() {
   const pe = s.querySelector('[data-tile="peer"]');
   pe.classList.toggle('cam-on', !!rs.cam);
   pe.classList.toggle('muted', rs.mic === false);
-  pe.classList.toggle('waiting', C.status === 'ringing');
+  pe.classList.toggle('waiting', C.status === 'ringing' || C.status === 'waiting');
   s.querySelector('[data-tile="peer-screen"]').hidden = !rs.screen;
   s.querySelector('[data-tile="my-screen"]').hidden = !C.screen;
   s.querySelector('.stage-main').classList.toggle('has-screen', !!(rs.screen || C.screen));

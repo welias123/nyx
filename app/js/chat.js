@@ -213,6 +213,20 @@ export function openChat(fid) {
   const ringSlot = main.querySelector('#ring-slot');
   const renderRing = () => import('./call.js').then(m => {
     const inc = m.incomingFrom(fid);
+    const rj = !inc && m.rejoinFor(fid);
+    clearInterval(ringSlot._t);
+    if (rj) {
+      const fr = state.friends.get(fid) || f;
+      const left = () => Math.max(0, Math.ceil((rj.until - Date.now()) / 1000));
+      ringSlot.dataset.id = 'rj:' + rj.id;
+      ringSlot.innerHTML = `<div class="ring-banner rejoin">
+        <div class="rb-av">${avatarHTML(fr, 46)}</div>
+        <div class="rb-txt"><b>Der Anruf mit ${esc(fr.displayName)} läuft noch</b><span>Du kannst noch <b class="rj-left">${left()}</b> Sekunden lang wieder beitreten</span></div>
+        <button class="btn primary sm shine" data-ring="rejoin">${icon('phone')} Beitreten</button>
+      </div>`;
+      ringSlot._t = setInterval(() => { const n = left(); const e = ringSlot.querySelector('.rj-left'); if (e) e.textContent = n; if (n <= 0) renderRing(); }, 1000);
+      return;
+    }
     if (!inc) { ringSlot.innerHTML = ''; delete ringSlot.dataset.id; return; }
     if (ringSlot.dataset.id === inc.id && ringSlot.firstChild) return;
     ringSlot.dataset.id = inc.id;
@@ -227,6 +241,7 @@ export function openChat(fid) {
   });
   ringSlot.addEventListener('click', e => {
     const a = e.target.closest('[data-ring]')?.dataset.ring, id = ringSlot.dataset.id;
+    if (a === 'rejoin') { import('./call.js').then(m => m.rejoinCall(fid)); return; }
     if (a && id) import('./call.js').then(m => m.handleIncoming(id, a));
   });
   renderRing();
