@@ -14,6 +14,7 @@ import { settings } from './settings-store.js';
 import * as snd from './sounds.js';
 import { $, el, esc, icon, toast, avatarHTML, toMs, openModal, confirmDialog, promptDialog } from './ui.js';
 import { desktop } from './desktop.js';
+import { attachVoiceRecorder } from './voicemsg.js';
 
 export const MAX_GROUP = 10;
 const me = () => state.user?.uid;
@@ -113,7 +114,7 @@ function incoming(gid, d) {
 }
 
 // ================= Klingeln bei Gruppenanrufen =================
-function checkRing(gid, d, first) {
+async function checkRing(gid, d, first) {
   const r = d.ring;
   const at = toMs(r?.at);
   if (!r || !at) return;
@@ -122,6 +123,10 @@ function checkRing(gid, d, first) {
   seenRing.set(gid, at);
   if (r.by === me() || !(r.uids || []).includes(me()) || inGroupCall(gid)) return;
   if (Date.now() - at > 40000) return;
+  if (first) { // Nyx wurde gerade erst geöffnet: nur klingeln, wenn wirklich noch jemand im Anruf ist
+    for (let i = 0; i < 40 && !voiceParts.has(gid); i++) await new Promise(r => setTimeout(r, 100));
+    if (!groupCallParts(gid).size || inGroupCall(gid)) return;
+  }
   startRing(gid, d);
 }
 async function startRing(gid, d) {
@@ -438,6 +443,12 @@ export async function openGroup(gid) {
   input.addEventListener('keydown', e => {
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); form.requestSubmit(); }
     if (e.key === 'Escape' && form._reply) { form.querySelector('.reply-bar')?.remove(); form._reply = null; }
+  });
+  attachVoiceRecorder(form, (t, x) => {
+    const b = writeBatch(db);
+    b.set(doc(colRef), { from: me(), text: t, createdAt: serverTimestamp(), ...x });
+    b.update(doc(db, 'groups', gid), { lastMessageAt: serverTimestamp(), lastFrom: me(), lastText: t });
+    return b.commit();
   });
   form.addEventListener('submit', async e => {
     e.preventDefault();

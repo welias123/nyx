@@ -16,7 +16,8 @@ import {
 import { desktop } from './desktop.js';
 import { inviteUrl, parseInvite } from './links.js';
 import { joinVoice, leaveVoice, voiceChannel, voiceUsersHTML, watchVoiceChannels, showVoiceRoom } from './voice.js';
-import { activityOf } from './activity.js';
+import { activityOf, statusShort } from './activity.js';
+import { attachVoiceRecorder } from './voicemsg.js';
 
 // ================= Rechte =================
 export const PERMS = [
@@ -600,6 +601,7 @@ export function openTextChannel(sid, cid) {
   const list = main.querySelector('#msg-list');
   const input = main.querySelector('#msg-input');
   const form = main.querySelector('#composer');
+  if (canSend) attachVoiceRecorder(form, (t, x) => sendChannelMessage(sid, c.id, t, x));
   const side = main.querySelector('#member-side');
   const typingLine = main.querySelector('#typing-line');
   const opts = {
@@ -820,7 +822,7 @@ function memberListHTML(sid) {
     return `<button class="ml-item ${st === 'offline' ? 'off' : ''}" data-member="${uid}">
       ${avatarHTML(p, 34, { status: true })}
       <span class="ml-txt"><span class="ml-name" ${color ? `style="color:${color}"` : ''}>${esc(nameIn(sid, uid))}${s.ownerId === uid ? `<i class="crown" title="Server-Besitzer">${icon('crown')}</i>` : ''}</span>
-        ${activityOf(p) ? `<span class="ml-sub playing">🎮 Spielt <b>${esc(activityOf(p).name)}</b></span>` : p.customStatus && st !== 'offline' ? `<span class="ml-sub">${esc(p.customStatus)}</span>` : ''}</span>
+        ${statusShort(p) ? `<span class="ml-sub playing">${statusShort(p)}</span>` : p.customStatus && st !== 'offline' ? `<span class="ml-sub">${esc(p.customStatus)}</span>` : ''}</span>
     </button>`;
   };
   let html = '';

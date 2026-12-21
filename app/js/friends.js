@@ -6,7 +6,7 @@ import { USERNAME_RE, openProfile } from './profile.js';
 import * as snd from './sounds.js';
 import { esc, icon, toast, avatarHTML, presenceOf, PRESENCE, confirmDialog, copyText, toDate, popover } from './ui.js';
 import { desktop } from './desktop.js';
-import { activityOf, elapsed } from './activity.js';
+import { activityOf, elapsed, statusShort, musicOf } from './activity.js';
 
 let unsubs = [];
 const friendUnsubs = new Map();
@@ -205,7 +205,7 @@ function renderList(body, onlineOnly) {
       return `<div class="f-row" data-uid="${f.uid}">
         ${avatarHTML(f, 40, { status: true })}
         <div class="f-txt"><b>${esc(f.displayName)}</b> <span class="f-user">@${esc(f.username)}</span>
-          <small>${activityOf(f) ? `🎮 Spielt <b>${esc(activityOf(f).name)}</b>` : esc(f.customStatus || PRESENCE[st].label)}</small></div>
+          <small>${statusShort(f) || esc(f.customStatus || PRESENCE[st].label)}</small></div>
         <div class="f-actions">
           <button class="round-btn" data-a="msg" data-id="${f.uid}" title="Nachricht">${icon('message')}</button>
           <button class="round-btn" data-a="call" data-id="${f.uid}" title="Anrufen">${icon('phone')}</button>
@@ -300,7 +300,7 @@ function renderActive(box) {
   if (!box) return;
   const online = [...state.friends.values()].filter(f => presenceOf(f.uid) !== 'offline');
   box.innerHTML = `<h3>Gerade aktiv</h3>${online.length
-    ? online.map(f => { const a = activityOf(f); return `<div class="an-card ${a ? 'playing' : ''}" data-uid="${f.uid}">${avatarHTML(f, 36, { status: true })}<div><b>${esc(f.displayName)}</b><small>${a ? `🎮 Spielt ${esc(a.name)}` : esc(f.customStatus || PRESENCE[presenceOf(f.uid)].label)}</small></div>${a ? `<div class="an-game">${a.cover ? `<img src="${esc(a.cover)}" alt="" loading="lazy" data-hb>` : ''}<span>${esc(a.name)}</span><small>${elapsed(a)}</small></div>` : ''}</div>`; }).join('')
+    ? online.map(f => { const a = activityOf(f); return `<div class="an-card ${a ? 'playing' : ''}" data-uid="${f.uid}">${avatarHTML(f, 36, { status: true })}<div><b>${esc(f.displayName)}</b><small>${statusShort(f) || esc(f.customStatus || PRESENCE[presenceOf(f.uid)].label)}</small></div>${a ? `<div class="an-game">${a.cover ? `<img src="${esc(a.cover)}" alt="" loading="lazy" data-hb>` : ''}<span>${esc(a.name)}</span><small>${elapsed(a)}</small></div>` : musicOf(f) ? `<div class="an-game an-music">${musicOf(f).cover ? `<img src="${esc(musicOf(f).cover)}" alt="" loading="lazy" data-hb>` : ''}<span>${esc(musicOf(f).title)}</span><small>${esc(musicOf(f).artist || '')}</small></div>` : ''}</div>`; }).join('')
     : `<div class="an-empty"><b>Hier ist es gerade still…</b><p class="muted small">Wenn Freunde online sind, siehst du sie hier.</p></div>`}`;
   box.onclick = e => { const c = e.target.closest('[data-uid]'); if (c) emit('openChat', c.dataset.uid); };
 }

@@ -42,6 +42,12 @@ jobs:
       - name: Spiel-Erkennung bauen (NyxProcs.exe – ersetzt PowerShell, kein Ruckeln mehr)
         shell: pwsh
         run: '& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" -nologo -optimize+ -platform:x64 -target:exe -out:native\NyxProcs.exe native\NyxProcs.cs; if (!(Test-Path native\NyxProcs.exe)) { exit 1 }'
+      - name: Musik-Erkennung bauen (NyxMedia.exe – „Hört gerade“ aus Windows)
+        shell: pwsh
+        run: '$fw = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319"; $wm = "$env:WINDIR\System32\WinMetadata"; & "$fw\csc.exe" -nologo -optimize+ -platform:x64 -target:exe -out:native\NyxMedia.exe "-r:$wm\Windows.Media.winmd" "-r:$wm\Windows.Foundation.winmd" "-r:$fw\System.Runtime.dll" native\NyxMedia.cs; if (!(Test-Path native\NyxMedia.exe)) { exit 1 }'
+      - name: Fernsteuerung bauen (NyxInput.exe – Maus/Tastatur, läuft nur nach Erlaubnis)
+        shell: pwsh
+        run: '& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" -nologo -optimize+ -platform:x64 -target:exe -out:native\NyxInput.exe native\NyxInput.cs; if (!(Test-Path native\NyxInput.exe)) { exit 1 }'
 
       - name: NyxSetup.exe bauen
         shell: bash

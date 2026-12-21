@@ -11,6 +11,7 @@ const http = require('http');
 const crypto = require('crypto');
 const { pathToFileURL } = require('url');
 const activity = require('./activity');
+const remote = require('./remote');
 
 const APP_DIR = path.join(__dirname, '..', 'app');
 const ICON = path.join(APP_DIR, 'assets', process.platform === 'win32' ? 'icon.ico' : 'icon.png');
@@ -122,8 +123,13 @@ function createWindow() {
     else if (/^https?:\/\//i.test(url)) shell.openExternal(url);
   });
 
+  // Seite neu geladen oder abgestürzt → es gibt keinen Anruf mehr, also auch keine Fernsteuerung
+  win.webContents.on('did-start-navigation', e => { if (e.isMainFrame && !e.isSameDocument) remote.reset(); });
+  win.webContents.on('render-process-gone', () => remote.reset());
+
   // DevTools mit Strg+Umschalt+I
   win.webContents.on('before-input-event', (e, input) => {
+    if (remote.isViewing()) return; // Fernsteuerung: F5 & Co. gehören dem anderen PC
     if (input.type === 'keyDown' && input.control && input.shift && input.key.toLowerCase() === 'i') {
       win.webContents.toggleDevTools(); e.preventDefault();
     }
@@ -286,6 +292,9 @@ function setupIpc() {
   ipcMain.on('app:restart', () => { app.relaunch(); app.quit(); });
   ipcMain.on('activity:start', e => { const wc = e.sender; activity.start(g => { if (!wc.isDestroyed()) wc.send('activity:changed', g); }); });
   ipcMain.on('activity:stop', () => activity.stop());
+  remote.setup({ getWin: () => win, helperExe });
+  ipcMain.on('media:start', e => startMedia(e.sender));
+  ipcMain.on('media:stop', () => stopMedia());
   ipcMain.on('sysaudio:stop', () => stopSysAudio());
   ipcMain.on('win:minimize', () => win?.minimize());
   ipcMain.on('win:maximize', () => { if (!win) return; win.isMaximized() ? win.unmaximize() : win.maximize(); });
@@ -448,5 +457,29 @@ app.whenReady().then(() => {
 });
 
 app.on('before-quit', () => { quitting = true; });
-app.on('will-quit', () => { globalShortcut.unregisterAll(); stopSysAudio(); stopGpuCap(); activity.stop(); });
+// ---------- „Hört gerade“: NyxMedia.exe liest aus Windows, welches Lied läuft (Spotify, YouTube, Apple Music …) ----------
+let mediaProc = null, mediaWc = null;
+function startMedia(wc) {
+  mediaWc = wc;
+  if (mediaProc) return;
+  const exe = helperExe('NyxMedia.exe');
+  if (!fs.existsSync(exe)) return;
+  let cp;
+  try { cp = spawn(exe, [String(process.pid)], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true }); } catch { return; }
+  mediaProc = cp;
+  const dec = new (require('string_decoder').StringDecoder)('utf8');
+  let buf = '';
+  cp.stdout.on('data', d => {
+    buf += dec.write(d);
+    let i;
+    while ((i = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+      try { const j = JSON.parse(line); if (mediaWc && !mediaWc.isDestroyed()) mediaWc.send('media:now', j.none ? null : j); } catch {}
+    }
+  });
+  cp.on('exit', () => { if (mediaProc === cp) mediaProc = null; });
+}
+function stopMedia() { try { mediaProc?.kill(); } catch {} mediaProc = null; }
+
+app.on('will-quit', () => { globalShortcut.unregisterAll(); stopSysAudio(); stopGpuCap(); activity.stop(); stopMedia(); remote.stop('quit'); });
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });

@@ -1,5 +1,5 @@
 // Online-Status über die Firebase Realtime Database (erkennt automatisch, wenn jemand offline geht)
-import { rtdb, ref, onValue, set, onDisconnect, rtdbTs } from './firebase.js';
+import { rtdb, ref, onValue, set, onDisconnect, rtdbTs, rtdbUpdate } from './firebase.js';
 import { state, emit } from './state.js';
 import { toast } from './ui.js';
 
@@ -20,7 +20,8 @@ function publicState() {
 
 export function publish() {
   if (!rtdb || !myUid) return;
-  set(ref(rtdb, `status/${myUid}`), { state: publicState(), last: rtdbTs() }).catch(e => console.warn('presence', e));
+  // update statt set: „Zusammen hören“ (listen/with) liegt im selben Knoten und darf nicht gelöscht werden
+  rtdbUpdate(ref(rtdb, `status/${myUid}`), { state: publicState(), last: rtdbTs() }).catch(e => console.warn('presence', e));
 }
 
 function activity() {
@@ -82,7 +83,10 @@ export function watchPresence(uid, tag = 'friend') {
   watchers.set(uid, {
     tags: new Set([tag]),
     unsub: onValue(ref(rtdb, `status/${uid}`), s => {
-      state.presence.set(uid, s.val()?.state || 'offline');
+      const v = s.val();
+      state.presence.set(uid, v?.state || 'offline');
+      (state.listenOf ||= new Map()).set(uid, v?.listen?.t ? v.listen : null);   // hostet „Zusammen hören“
+      (state.listenWith ||= new Map()).set(uid, v?.with || null);                  // hört bei jemandem mit
       emit('presence');
     }, () => {}),
   });
@@ -96,6 +100,7 @@ export function unwatchPresence(uid, tag = 'friend') {
   w.unsub();
   watchers.delete(uid);
   state.presence.delete(uid);
+  state.listenOf?.delete(uid); state.listenWith?.delete(uid);
 }
 
 // ---- "schreibt…" in Server-Kanälen ----

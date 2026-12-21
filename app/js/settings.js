@@ -377,6 +377,7 @@ const RENDER = {
       <div class="q-cards" id="s-fps">${FPS.map(f => `<button class="q-card ${qualityOf().fps === f ? 'active' : ''}" data-f="${f}"><b>${f} FPS</b><small>${{ 30: 'Spart Internet', 60: 'Flüssig – Standard', 120: 'Nur 1080p · ca. 15 Mbit/s Upload', 240: 'Maximum – braucht viel Upload' }[f]}</small></button>`).join('')}</div>
       <div class="note" id="s-info"></div>
       ${toggleRow('streamAudio', 'Ton übertragen', 'Spiel- &amp; PC-Sound mitsenden (bei ganzem Bildschirm)')}
+      ${toggleRow('allowRemote', 'Fernsteuerung erlauben', 'Freunde, die deinem Bildschirm zuschauen, dürfen fragen, ob sie dir mit Maus und Tastatur helfen dürfen. Du musst es jedes Mal selbst bestätigen.')}
       ${toggleRow('showStats', 'Stream-Infos anzeigen', 'Auflösung, FPS und Bitrate unten im Stream')}
       <h3>Zuschauen</h3>
       <label class="toggle-row"><span><b>Streams über die Grafikkarte dekodieren</b><small class="muted">Aus (empfohlen): Streams deiner Freunde laufen flüssig, auch wenn du nebenbei zockst. Nur einschalten, wenn dein Prozessor sehr schwach ist.</small></span>
@@ -466,6 +467,8 @@ const RENDER = {
       <p class="muted">Nyx erkennt automatisch, welches Spiel du gerade spielst, und zeigt es deinen Freunden – mit Cover, in der Freundesliste, im Profil und in Servern.</p>
       <div id="act-now"></div>
       ${toggleRow('shareActivity', 'Zeige, was ich spiele', 'Aus = niemand sieht dein Spiel. Im Status „Unsichtbar“ wird es auch nie gezeigt.')}
+      <h3>🎵 Hört gerade</h3>
+      ${toggleRow('shareMusic', 'Zeige, was ich höre', 'Spotify, YouTube im Browser, Apple Music, Deezer … und Nyx Music. Nyx liest nur Titel und Künstler aus Windows – kein Login nötig.')}
       <p class="muted small">Erkannt werden über 150 bekannte Spiele sowie alle Steam- und Epic-Spiele. Nyx schaut nur, welche Programme laufen – sonst nichts.</p>`;
     bindSettings(root, draw);
     draw();

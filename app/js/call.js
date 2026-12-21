@@ -1,13 +1,14 @@
 // Sprach-/Videoanrufe & Bildschirm teilen (WebRTC, direkt von PC zu PC; Firestore nur zum Verbinden)
 import { db, doc, collection, setDoc, updateDoc, onSnapshot, addDoc, query, where, serverTimestamp, emulator } from './firebase.js';
 import { iceServers } from './firebase-config.js';
-import { state, emit } from './state.js';
+import { state, emit, on } from './state.js';
 import { settings, setSetting, onSetting } from './settings-store.js';
 import { sendCallLog } from './chat.js';
 import * as snd from './sounds.js';
 import { $, el, esc, icon, toast, avatarHTML, openModal, fmtDuration, toMs, userVolPct, setUserVolPct, volumeMenu, callFullscreen, toggleSideChat } from './ui.js';
 import { desktop } from './desktop.js';
 import { inVoice, leaveVoice, renderVoiceRoomPanel } from './voice.js';
+import { remoteHello, remoteMsg, remoteGone, remoteCheck, decorateRemote, controlBtn, toggleControl, giveControl, endControl } from './remote.js';
 
 // ---------- Qualitätsstufen ----------
 // Wie bei Discord: nur 1080p und 1440p, jeweils 30 oder 60 FPS. Die Bitraten liegen bewusst in dem Bereich, den
@@ -210,10 +211,13 @@ function onRemoteTrack(e, pc) {
 
 function setupDC(dc) {
   C.dc = dc;
-  dc.onopen = () => sendState();
+  const c = C;
+  dc.onopen = () => { sendState(); remoteHello(rcCtx(c)); };
+  dc.onclose = () => { if (c.dc === dc) remoteGone(c.peer); };
   dc.onmessage = e => {
     try {
       const m = JSON.parse(e.data);
+      if (m.t === 'rc' || m.t === 'ri') { if (C === c && c.dc === dc) remoteMsg(rcCtx(c), m); return; }
       if (m.t === 'state' && C) {
         const before = C.remoteState;
         C.remoteState = m;
@@ -224,6 +228,19 @@ function setupDC(dc) {
     } catch {}
   };
 }
+
+// Verbindung zur Fernsteuerung (remote.js)
+const rcCtx = c => c.rc ||= {
+  uid: c.peer,
+  alive: () => C === c,
+  send: o => { if (c.dc?.readyState !== 'open') return false; try { c.dc.send(JSON.stringify(o)); return true; } catch { return false; } },
+  full: () => c.dc?.bufferedAmount > 8192,
+  share: () => (C === c && c.screen ? c.screenSrc : null),
+  tile: () => { const t = C === c ? c.stageEl?.querySelector('[data-tile="peer-screen"]') : null; return t && !t.hidden ? t : null; },
+  open: () => { if (C === c && c.streamHidden) { c.streamHidden = false; applyOutput(); renderStage(); } },
+  grow: t => { if (!t.classList.contains('focused')) focusTile(c.stageEl, t); },
+};
+on('remote', () => renderStage());
 
 function sendState() {
   if (C?.dc?.readyState !== 'open') return;
@@ -736,6 +753,7 @@ function finish(reason) {
   c.unsubs.forEach(u => { try { u(); } catch {} });
   c.timers.forEach(t => { clearTimeout(t); clearInterval(t); });
   snd.stopRingback();
+  remoteGone(c.peer);
   try { c.pc?.close(); } catch {}
   c.mic?.raw.getTracks().forEach(t => t.stop());
   c.mic?.ctx.close().catch(() => {});
@@ -778,7 +796,7 @@ export async function toggleCam(force) {
 export function openStreamDialog() {
   if (!C) return;
   if (C.screen) { stopScreen(); return; }
-  openStreamPicker((stream, q) => startScreen(stream, q));
+  openStreamPicker((stream, q, src) => startScreen(stream, q, src));
 }
 
 // Auswahl: Bildschirm/Fenster + Qualität. Wird von Anrufen und Sprachkanälen benutzt.
@@ -845,9 +863,10 @@ export function openStreamPicker(onPicked) {
     if (desktop && !selected) return toast('Wähle zuerst einen Bildschirm oder ein Fenster.', 'warn');
     const q = qualityOf(res, fps);
     // Wichtig: Capture direkt im Klick starten (Browser verlangen eine Nutzer-Aktion)
-    const p = desktop ? captureDesktop(selected, q, audio) : captureBrowser(q, audio);
+    const src = desktop ? selected : null;
+    const p = desktop ? captureDesktop(src, q, audio) : captureBrowser(q, audio);
     close();
-    p.then(stream => stream && onPicked(stream, q)).catch(e => {
+    p.then(stream => stream && onPicked(stream, q, src)).catch(e => {
       if (e?.name !== 'NotAllowedError' && e?.name !== 'AbortError') toast(`Bildschirm teilen fehlgeschlagen: ${e.message}`, 'error', 6000);
     });
   });
@@ -994,7 +1013,7 @@ function captureBrowser(q, audio) {
   });
 }
 
-async function startScreen(stream, q) {
+async function startScreen(stream, q, src = null) {
   if (!C) { stream.getTracks().forEach(t => t.stop()); return; }
   if (C.screen) C.screen.getTracks().forEach(t => t.stop());
   const vt = stream.getVideoTracks()[0];
@@ -1003,7 +1022,7 @@ async function startScreen(stream, q) {
   // Auf Zielauflösung herunterskalieren (Seitenverhältnis bleibt, nie hochskalieren)
   const st = vt.getSettings();
   const scale = st.width && st.height ? Math.max(1, st.width / q.w, st.height / q.h) : 1;
-  C.screen = stream; C.screenQ = q; C.screenScale = scale; C.bwGuard = newBwGuard(q); C.screenStill = false;
+  C.screen = stream; C.screenQ = q; C.screenSrc = src; C.screenScale = scale; C.bwGuard = newBwGuard(q); C.screenStill = false;
   await C.tx[2].sender.replaceTrack(vt);
   const at = stream.getAudioTracks()[0];
   await C.tx[3].sender.replaceTrack(at || null);
@@ -1039,6 +1058,7 @@ function buildStage() {
         <div class="tile-badge live">${icon('live')} LIVE</div><div class="stream-stats"></div>
         <div class="tile-name">${icon('screen')}<span>${esc(peer.displayName)}s Bildschirm</span></div>
         <div class="tile-tools"><label class="vol" title="Stream-Lautstärke">${icon('volume')}<input type="range" min="0" max="100" value="100" data-c="svol"></label>
+          ${controlBtn()}
           <button class="icon-btn sm" data-c="tile-fs" title="Vollbild">${icon('maximize')}</button>
           <button class="icon-btn sm" data-c="close-stream" title="Stream schließen">${icon('x')}</button></div>
       </div>
@@ -1046,7 +1066,7 @@ function buildStage() {
         <video autoplay playsinline muted></video>
         <div class="tile-badge live">${icon('live')} LIVE</div><div class="stream-stats"></div>
         <div class="tile-name">${icon('screen')}<span>Dein Stream</span></div>
-        <div class="tile-tools"><button class="icon-btn sm" data-c="tile-fs" title="Vollbild">${icon('maximize')}</button></div>
+        <div class="tile-tools">${controlBtn(true)}<button class="icon-btn sm" data-c="tile-fs" title="Vollbild">${icon('maximize')}</button></div>
       </div>
       <div class="tile user-tile" data-tile="peer">
         <video autoplay playsinline></video>
@@ -1082,6 +1102,10 @@ function buildStage() {
     if (c === 'side-chat') toggleSideChat();
     if (c === 'fs') callFullscreen(C.stageEl);
     if (c === 'tile-fs') tileFs(e.target.closest('.tile'));
+    const rc = C && e.target.closest('[data-rc]')?.dataset.rc;
+    if (rc === 'view') toggleControl(rcCtx(C));
+    if (rc === 'give') giveControl([rcCtx(C)]);
+    if (rc === 'end') endControl();
     if (c === 'close-stream' || c === 'watch-stream') {
       C.streamHidden = c === 'close-stream';
       if (C.streamHidden && document.fullscreenElement?.dataset?.tile === 'peer-screen') document.exitFullscreen().catch(() => {});
@@ -1221,6 +1245,9 @@ function renderStage() {
   s.querySelector('[data-tile="peer-screen"]').hidden = !showPeer;
   pe.querySelector('.watch-btn').hidden = !(rs.screen && C.streamHidden);
   s.querySelector('[data-tile="my-screen"]').hidden = !C.screen;
+  remoteCheck();
+  decorateRemote(s.querySelector('[data-tile="peer-screen"]'), C.peer);
+  decorateRemote(s.querySelector('[data-tile="my-screen"]'), null, true);
   s.querySelector('.stage-main').classList.toggle('has-screen', !!(showPeer || C.screen));
   const ctrl = (c, ic, on, title) => { const b = s.querySelector(`[data-c="${c}"]`); b.innerHTML = icon(ic); b.classList.toggle('off', !on); b.title = title; };
   ctrl('mic', callState.muted ? 'micOff' : 'mic', !callState.muted, callState.muted ? 'Stummschaltung aufheben' : 'Stummschalten');

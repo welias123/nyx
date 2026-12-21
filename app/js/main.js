@@ -11,7 +11,8 @@ import { $, esc, icon, avatarHTML, PRESENCE, logoSVG, openModal, popover, prompt
 import { desktop } from './desktop.js';
 import { startServers, stopServers, mountServerUI, joinByCode, inviteMenuHTML, sendServerInvite } from './servers.js';
 import { leaveVoice } from './voice.js';
-import { startActivity, stopActivity, activityOf } from './activity.js';
+import { startActivity, stopActivity, activityOf, statusShort } from './activity.js';
+import { showMusic, stopMusic } from './music.js';
 import { startGroups, stopGroups, openGroup, groupName, groupAvatarHTML, isGroupUnread, groupCallParts, inGroupCall, groupRinging, leaveGroup, joinGroupCall, addPeopleToGroup } from './groups.js';
 
 let subs = [];
@@ -34,6 +35,7 @@ export function mountMain(root, profile) {
       <button class="sb-search" id="sb-search">${icon('search')}<span>Unterhaltung finden</span><kbd>Strg K</kbd></button>
       <nav class="sb-nav">
         <button class="sb-item" data-nav="friends">${icon('users')}<span>Freunde</span><b class="badge" id="req-badge" hidden></b></button>
+        <button class="sb-item sb-music" data-nav="music">${icon('music')}<span>Nyx Music</span><i class="sb-new">NEU</i></button>
       </nav>
       <div class="sb-label"><span>Direktnachrichten</span></div>
       <div class="dm-list" id="dm-list"></div>
@@ -71,7 +73,7 @@ export function mountMain(root, profile) {
     on('friends', renderDMList), on('presence', () => { renderDMList(); renderUserPanel(); }),
     on('chats', () => { renderDMList(); updateUnreadBadge(); }), on('typing', renderDMList),
     on('requests', renderBadges), on('call', () => { renderDMList(); renderUserPanel(); renderVoicePanel(); }), on('incoming', renderDMList),
-    on('nav', renderDMList), on('audio', renderUserPanel), on('me', renderDMList), on('groups', () => { renderDMList(); updateUnreadBadge(); }), on('voice', renderDMList), on('profiles', renderDMList), on('openChat', uid => openChat(uid)),
+    on('nav', () => { renderDMList(); document.querySelectorAll('.sb-item[data-nav]').forEach(b => b.classList.toggle('active', b.dataset.nav === state.view)); }), on('audio', renderUserPanel), on('me', renderDMList), on('groups', () => { renderDMList(); updateUnreadBadge(); }), on('voice', renderDMList), on('profiles', renderDMList), on('openChat', uid => openChat(uid)),
     on('showFriends', showFriends),
   );
 
@@ -83,6 +85,7 @@ export function mountMain(root, profile) {
     const grp = e.target.closest('[data-group]');
     if (grp) { openGroup(grp.dataset.group); closeMobile(); return; }
     if (e.target.closest('[data-nav="friends"]')) { showFriends(); closeMobile(); return; }
+    if (e.target.closest('[data-nav="music"]')) { showMusic(); closeMobile(); return; }
   });
   sb.addEventListener('contextmenu', e => {
     const grp = e.target.closest('[data-group]');
@@ -163,6 +166,7 @@ export async function unmountMain() {
   mounted = false;
   await hangupIfAny();
   await leaveVoice(true);
+  stopMusic();
   runCleanup();
   stopServers();
   subs.forEach(u => { try { u(); } catch {} }); subs = [];
@@ -220,7 +224,7 @@ function renderDMList() {
       : typing ? '<span class="typing-dots"><i></i><i></i><i></i></span> schreibt…'
       : inCallWith === f.uid ? `${icon('phone')} Im Anruf`
       : rejoinFor(f.uid) ? `${icon('phone')} Anruf läuft noch – beitreten`
-      : activityOf(f) ? `${icon('gamepad')} Spielt <b>${esc(activityOf(f).name)}</b>`
+      : statusShort(f) ? statusShort(f)
       : esc(f.customStatus || '');
     return `<button class="dm-item ${state.activeChat === f.uid ? 'active' : ''} ${unread ? 'unread' : ''} ${ringing ? 'ringing' : ''}" data-chat="${f.uid}">
       ${avatarHTML(f, 34, { status: true })}
@@ -253,7 +257,7 @@ function renderUserPanel() {
   box.innerHTML = `
     <button class="up-me" id="up-me" title="Status &amp; Profil">
       ${avatarHTML(me, 34, { status: true })}
-      <span class="up-names"><b>${esc(me.displayName)}</b><small>${activityOf(me) && p !== 'invisible' ? `🎮 ${esc(activityOf(me).name)}` : esc(me.customStatus || PRESENCE[p]?.label || '')}</small></span>
+      <span class="up-names"><b>${esc(me.displayName)}</b><small>${statusShort(me) && p !== 'invisible' ? statusShort(me).replace(/<\/?b>/g, '') : esc(me.customStatus || PRESENCE[p]?.label || '')}</small></span>
     </button>
     <div class="up-btns">
       <button class="icon-btn ${callState.muted ? 'off' : ''}" id="up-mic" title="${callState.muted ? 'Stummschaltung aufheben' : 'Stummschalten'} (Strg+Umschalt+M)">${icon(callState.muted ? 'micOff' : 'mic')}</button>

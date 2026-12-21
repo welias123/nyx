@@ -7,6 +7,7 @@ import { state, emit, on, setCleanup } from './state.js';
 import { settings, onSetting } from './settings-store.js';
 import { callState, getMic, level, micShouldBeOn, setEncoding, preferH264, boostSdp, openStreamPicker, fpsTxt, newBwGuard, guardScreenBitrate, guardNote, smoothReceiver, screenIsStill, streamLogRecv, streamLogSend, senderLimit, slimNote, inCall, hangupIfAny, toggleMute, toggleDeaf } from './call.js';
 import { can, profileOf, nameIn, ensureProfile, openVoiceChannel } from './servers.js';
+import { remoteHello, remoteMsg, remoteGone, remoteCheck, decorateRemote, controlBtn, toggleControl, giveControl, endControl } from './remote.js';
 import * as snd from './sounds.js';
 import { $, el, esc, icon, toast, avatarHTML, fmtDuration, volumeMenu, callFullscreen, toggleSideChat } from './ui.js';
 
@@ -205,6 +206,7 @@ function ensurePeer(v, uid, remoteSess) {
 function closePeer(v, p) {
   p.unsub?.();
   clearTimeout(p.failT);
+  remoteGone(p.uid);
   try { p.pc?.close(); } catch {}
   p.audioEl.remove(); p.screenAudioEl.remove();
   v.peers.delete(p.uid);
@@ -213,12 +215,31 @@ function closePeer(v, p) {
   onDisconnect(ref(rtdb, `rtc/${p.uid}/${me()}`)).cancel().catch(() => {});
 }
 
+// Kleiner Datenkanal direkt zum anderen – nur für die Fernsteuerung (remote.js)
+const rcCtx = (v, p) => p.rc ||= {
+  uid: p.uid,
+  alive: () => V === v && v.peers.get(p.uid) === p,
+  send: o => { if (p.dc?.readyState !== 'open') return false; try { p.dc.send(JSON.stringify(o)); return true; } catch { return false; } },
+  full: () => p.dc?.bufferedAmount > 8192,
+  share: () => (V === v && v.screen && v.parts.get(p.uid)?.watch === me() ? v.screenSrc : null), // nur wer gerade zuschaut
+  tile: () => (V === v && v.watching === p.uid && v.tiles.get(`w:${p.uid}`)) || null,
+};
+function setupCtl(v, p, dc) {
+  p.dc = dc;
+  dc.onopen = () => remoteHello(rcCtx(v, p));
+  dc.onclose = () => { if (p.dc === dc) { p.dc = null; remoteGone(p.uid); } };
+  dc.onmessage = e => { if (V === v && p.dc === dc) try { remoteMsg(rcCtx(v, p), JSON.parse(e.data)); } catch {} };
+}
+on('remote', () => renderStage());
+
 function newPC(v, p) {
+  if (p.dc) { remoteGone(p.uid); p.dc = null; } // neue Verbindung → eine laufende Fernsteuerung endet
   try { p.pc?.close(); } catch {}
   const pc = new RTCPeerConnection({ iceServers, bundlePolicy: 'max-bundle' });
   Object.assign(p, { pc, remote: {}, candSeen: new Set(), candQ: [], outQ: [], sent: false, state: 'connecting', sendingScreen: false, analyser: null });
   pc.onicecandidate = e => { if (e.candidate && p.pc === pc) sendCand(p, JSON.parse(JSON.stringify(e.candidate.toJSON()))); };
   pc.ontrack = e => onTrack(v, p, pc, e);
+  pc.ondatachannel = e => { if (p.pc === pc) setupCtl(v, p, e.channel); };
   pc.onconnectionstatechange = () => onConn(v, p, pc);
   return pc;
 }
@@ -238,6 +259,7 @@ async function makeOffer(v, p) {
   const pc = newPC(v, p);
   p.tx = [0, 1, 2, 3].map(i => pc.addTransceiver(i === 0 || i === 3 ? 'audio' : 'video', { direction: 'sendrecv' }));
   preferH264(p.tx[2]);
+  setupCtl(v, p, pc.createDataChannel('ctl'));
   try {
     await attachTracks(p);
     const offer = await pc.createOffer();
@@ -401,17 +423,17 @@ export function toggleVoiceScreen() {
   if (!V) return;
   if (V.screen) { stopVoiceScreen(); return; }
   if (!V.canStream) return toast('Du darfst auf diesem Server nicht streamen.', 'warn');
-  openStreamPicker((stream, q) => startVoiceScreen(stream, q));
+  openStreamPicker((stream, q, src) => startVoiceScreen(stream, q, src));
 }
 
-function startVoiceScreen(stream, q) {
+function startVoiceScreen(stream, q, src = null) {
   if (!V) { stream.getTracks().forEach(t => t.stop()); return; }
   V.screen?.getTracks().forEach(t => t.stop());
   const vt = stream.getVideoTracks()[0];
   vt.contentHint = q.fps >= 60 ? 'motion' : 'detail';
   vt.onended = () => stopVoiceScreen();
   const st = vt.getSettings();
-  V.screen = stream; V.screenQ = q; V.screenStill = false;
+  V.screen = stream; V.screenQ = q; V.screenSrc = src; V.screenStill = false;
   V.screenScale = st.width && st.height ? Math.max(1, st.width / q.w, st.height / q.h) : 1;
   for (const p of V.peers.values()) p.sendingScreen = false; // neu zuweisen
   updateScreenSenders();
@@ -487,6 +509,10 @@ function buildStage() {
     if (w) watchStream(w);
     if (e.target.closest('[data-unwatch]')) stopWatching();
     if (e.target.closest('[data-tfs]')) callFullscreen(V.stageEl, e.target.closest('.tile'));
+    const rc = V && e.target.closest('[data-rc]')?.dataset.rc;
+    if (rc === 'view' && V.peers.has(V.watching)) toggleControl(rcCtx(V, V.peers.get(V.watching)));
+    if (rc === 'give') giveControl([...V.peers.values()].map(p => rcCtx(V, p)).filter(c => c.share()));
+    if (rc === 'end') endControl();
     const av = e.target.closest('[data-prof]')?.dataset.prof;
     if (av && V) { if (V.group) (await import('./profile.js')).openProfile(av, {}); else (await import('./servers.js')).openMemberProfile(V.sid, av); }
   });
@@ -544,6 +570,7 @@ function renderStage() {
       <div class="tile-badge live">${icon('live')} LIVE</div><div class="stream-stats"></div>
       <div class="tile-name">${icon('screen')}<span></span></div>
       <div class="tile-tools"><label class="vol" title="Stream-Lautstärke">${icon('volume')}<input type="range" min="0" max="100" value="${Math.round((V.streamVol ?? 1) * 100)}" data-svol></label>
+        ${controlBtn()}
         <button class="icon-btn sm" data-tfs title="Vollbild">${icon('maximize')}</button>
         <button class="btn ghost sm" data-unwatch>${icon('x')} Stream verlassen</button></div>
     </div>`, focus);
@@ -579,7 +606,7 @@ function renderStage() {
         <video autoplay playsinline muted></video>
         <div class="tile-badge live">${icon('live')} LIVE</div><div class="stream-stats"></div>
         <div class="tile-name">${icon('screen')}<span>Dein Stream</span></div>
-        <div class="tile-tools"><button class="icon-btn sm" data-tfs title="Vollbild">${icon('maximize')}</button></div>
+        <div class="tile-tools">${controlBtn(true)}<button class="icon-btn sm" data-tfs title="Vollbild">${icon('maximize')}</button></div>
       </div>`, grid);
       setVideo(st.querySelector('video'), V.screen);
     } else if (!isMe && e.screen && V.watching !== uid) {
@@ -595,6 +622,9 @@ function renderStage() {
     }
   }
   for (const [k, t] of V.tiles) if (!keep.has(k)) { t.remove(); V.tiles.delete(k); }
+  remoteCheck();
+  if (V.watching) decorateRemote(V.tiles.get(`w:${V.watching}`), V.watching);
+  decorateRemote(V.tiles.get('m:me'), null, true);
   grid.dataset.count = String(grid.children.length);
 
   // Steuerleiste

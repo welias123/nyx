@@ -8,3 +8,5 @@ website/download/
 native/NyxAudio.exe
 native/NyxCapture.exe
 native/NyxProcs.exe
+native/NyxMedia.exe
+native/NyxInput.exe

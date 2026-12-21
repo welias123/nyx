@@ -24,6 +24,14 @@ contextBridge.exposeInMainWorld('nyx', {
   startFlags: { get: () => ipcRenderer.invoke('flags:get'), set: (k, v) => ipcRenderer.invoke('flags:set', k, v), restart: () => ipcRenderer.send('app:restart') },
   streamlog: { write: s => ipcRenderer.send('streamlog:write', String(s)) },
   activity: { start: () => ipcRenderer.send('activity:start'), stop: () => ipcRenderer.send('activity:stop'), on: cb => listen('activity:changed', cb) },
+  nowPlaying: { start: () => ipcRenderer.send('media:start'), stop: () => ipcRenderer.send('media:stop'), on: cb => listen('media:now', cb) },
+  remote: {
+    start: o => ipcRenderer.invoke('remote:start', o),
+    stop: () => ipcRenderer.send('remote:stop'),
+    input: m => ipcRenderer.send('remote:input', m),
+    viewing: on => ipcRenderer.send('remote:viewing', !!on),
+    onStopped: cb => listen('remote:stopped', cb),
+  },
   sysaudio: {
     start: () => ipcRenderer.invoke('sysaudio:start'),
     stop: () => ipcRenderer.send('sysaudio:stop'),

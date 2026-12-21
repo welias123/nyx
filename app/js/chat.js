@@ -8,6 +8,8 @@ import * as snd from './sounds.js';
 import { $, el, esc, icon, toast, avatarHTML, presenceOf, PRESENCE, toDate, toMs, fmtTime, fmtDay, fmtStamp, sameDay, fmtDuration, popover, confirmDialog, openModal } from './ui.js';
 import { desktop } from './desktop.js';
 import { INVITE_LINK_RE } from './links.js';
+import { attachVoiceRecorder, voiceHTML } from './voicemsg.js';
+import { listenCardHTML } from './music.js';
 
 let chatsUnsub = null;
 const READ_KEY = () => `nyx.read.${state.user.uid}`;
@@ -118,6 +120,7 @@ export function openChat(fid) {
   const list = main.querySelector('#msg-list');
   const input = main.querySelector('#msg-input');
   const form = main.querySelector('#composer');
+  attachVoiceRecorder(form, (t, x) => sendMessage(fid, t, x));
   const side = main.querySelector('#profile-side');
   bindProfileCard(side);
 
@@ -378,8 +381,8 @@ export function renderMessages(msgs, {
       ${grouped ? `<time class="side-time">${fmtTime(d)}</time>` : `<button class="msg-av" data-uid-av="${esc(author.uid)}">${avatarHTML(author, 40)}</button>`}
       <div class="msg-body">
         ${grouped ? '' : `<div class="msg-meta"><b data-uid-av="${esc(author.uid)}" ${color ? `style="color:${color}"` : ''}>${name}</b><time>${fmtStamp(d)}</time>${m.pinned ? `<span class="pin-tag">${icon('pin')} Angepinnt</span>` : ''}</div>`}
-        ${onlyLink ? '' : `<div class="msg-text ${jumbo ? 'jumbo' : ''}">${formatText(text, { mentions })}${m.editedAt ? '<small class="edited">(bearbeitet)</small>' : ''}</div>`}
-        ${embedsFor(text)}
+        ${m.voice?.data ? voiceHTML(m) : m.listen?.host ? listenCardHTML(m) : `${onlyLink ? '' : `<div class="msg-text ${jumbo ? 'jumbo' : ''}">${formatText(text, { mentions })}${m.editedAt ? '<small class="edited">(bearbeitet)</small>' : ''}</div>`}
+        ${embedsFor(text)}`}
         ${reactionsHTML(m, who)}
       </div>
       <div class="msg-tools">
@@ -387,7 +390,7 @@ export function renderMessages(msgs, {
         <button class="icon-btn sm" data-act="react-msg" title="Reaktion hinzufügen">${icon('smilePlus')}</button>
         <button class="icon-btn sm" data-act="reply-msg" title="Antworten">${icon('reply')}</button>
         ${canPin(m) ? `<button class="icon-btn sm ${m.pinned ? 'on' : ''}" data-act="pin-msg" title="${m.pinned ? 'Nicht mehr anpinnen' : 'Anpinnen'}">${icon('pin')}</button>` : ''}
-        ${m.from === me ? `<button class="icon-btn sm" data-act="edit-msg" title="Bearbeiten">${icon('edit')}</button>` : ''}
+        ${m.from === me && !m.voice && !m.listen ? `<button class="icon-btn sm" data-act="edit-msg" title="Bearbeiten">${icon('edit')}</button>` : ''}
         ${canDelete(m) ? `<button class="icon-btn sm danger" data-act="del-msg" title="Löschen">${icon('trash')}</button>` : ''}
       </div>
     </div>`;
@@ -495,7 +498,7 @@ export async function openPins(anchor, colRef, { authorOf = dmAuthor, nameOf = a
 // Systemzeilen in Gruppen (erstellt, hinzugefügt, verlassen, Anruf)
 function systemLineHTML(m, name, d) {
   const by = `<b data-uid-av="${esc(m.from)}">${name}</b>`;
-  const nm = u => u === state.user.uid ? 'dich' : (state.friends.get(u) || state.profiles.get(u))?.displayName || m.names?.[u] || 'Unbekannt';
+  const nm = u => u === state.user.uid ? (m.type === 'gcreate' ? 'dir' : 'dich') : (state.friends.get(u) || state.profiles.get(u))?.displayName || m.names?.[u] || 'Unbekannt';
   const others = (m.uids || []).map(u => `<b>${esc(nm(u))}</b>`).join(', ');
   const txt = m.type === 'gcreate' ? `${by} hat die Gruppe erstellt${others ? ` mit ${others}` : ''}.`
     : m.type === 'gadd' ? `${by} hat ${others} zur Gruppe hinzugefügt.`

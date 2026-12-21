@@ -33,8 +33,61 @@ function sync() {
   emit('activity');
 }
 
+// ---------- „Hört gerade“ ----------
+// Quelle 1: Windows (Spotify, YouTube im Browser, Apple Music …) über NyxMedia.exe · Quelle 2: Nyx Music selbst
+let pcMusic = null, nyxMusic = null, musicPublished, musicClearT = 0;
+const coverCache = new Map();
+const APPS = [[/spotify/i, 'Spotify'], [/applemusic|itunes/i, 'Apple Music'], [/deezer/i, 'Deezer'], [/tidal/i, 'TIDAL'], [/amazon/i, 'Amazon Music'],
+  [/soundcloud/i, 'SoundCloud'], [/zunemusic|mediaplayer/i, 'Media Player'], [/chrome|msedge|firefox|308046b0af4a39cb|brave|opera|vivaldi/i, 'Browser']];
+const appName = id => (APPS.find(([r]) => r.test(id || '')) || [null, ''])[1];
+
+async function coverFor(title, artist) {
+  const k = `${artist}|${title}`.toLowerCase();
+  if (coverCache.has(k)) return coverCache.get(k);
+  let url = null;
+  try {
+    const r = await fetch(`https://itunes.apple.com/search?media=music&entity=song&limit=1&term=${encodeURIComponent(`${artist} ${title}`.slice(0, 120))}`);
+    url = (await r.json()).results?.[0]?.artworkUrl100?.replace('100x100bb', '300x300bb') || null;
+  } catch {}
+  coverCache.set(k, url);
+  return url;
+}
+
+export function setNyxMusic(t) { nyxMusic = t; syncMusic(); }
+
+async function syncMusic() {
+  if (!state.user) return;
+  const src = nyxMusic ? { ...nyxMusic, app: 'Nyx Music' }
+    : pcMusic?.title ? { title: pcMusic.title, artist: pcMusic.artist || '', app: appName(pcMusic.app) } : null;
+  const want = settings.shareMusic && state.myPresence !== 'invisible' ? src : null;
+  const key = want ? `${want.title}|${want.artist}|${want.app}` : null;
+  if (musicPublished === undefined && !key && !state.me?.music) { musicPublished = null; return; }
+  // Kurze Pausen / Songwechsel nicht sofort als „hört nichts“ melden
+  if (!key && musicPublished) { if (!musicClearT) musicClearT = setTimeout(() => { musicClearT = 0; publishMusic(null, null); }, 15000); return; }
+  clearTimeout(musicClearT); musicClearT = 0;
+  if (key === musicPublished) return;
+  publishMusic(want, key);
+}
+async function publishMusic(want, key) {
+  musicPublished = key;
+  let cover = want?.cover || null;
+  if (want && !cover) cover = await coverFor(want.title, want.artist);
+  if (musicPublished !== key || !state.user) return;
+  updateDoc(doc(db, 'users', state.user.uid), {
+    music: want ? { title: want.title.slice(0, 120), artist: (want.artist || '').slice(0, 120), app: want.app || '', cover: cover || null, since: serverTimestamp() } : deleteField(),
+  }).catch(e => console.warn('music', e));
+  emit('activity');
+}
+function startNowPlaying() {
+  if (!desktop?.nowPlaying) return;
+  if (settings.shareMusic) desktop.nowPlaying.start(); else { desktop.nowPlaying.stop(); pcMusic = null; }
+}
+
 export function startActivity() {
-  published = undefined; detected = null;
+  published = undefined; detected = null; musicPublished = undefined; pcMusic = null;
+  if (desktop?.nowPlaying) offs.push(desktop.nowPlaying.on(m => { pcMusic = m || null; syncMusic(); }));
+  startNowPlaying();
+  offs.push(on('presence', syncMusic), onSetting(k => { if (k === 'shareMusic') { startNowPlaying(); syncMusic(); } }));
   if (desktop?.activity) {
     offs.push(desktop.activity.on(g => { detected = g || null; sync(); emit("activity"); }));
     desktop.activity.start();
@@ -46,12 +99,12 @@ export function startActivity() {
 // Beim Abmelden: Aktivität entfernen
 export async function stopActivity() {
   offs.forEach(o => { try { o(); } catch {} }); offs = [];
-  desktop?.activity?.stop();
-  detected = null;
-  if (state.user && (published || state.me?.activity)) {
-    try { await updateDoc(doc(db, 'users', state.user.uid), { activity: deleteField() }); } catch {}
+  desktop?.activity?.stop(); desktop?.nowPlaying?.stop();
+  detected = null; pcMusic = null; nyxMusic = null; clearTimeout(musicClearT); musicClearT = 0;
+  if (state.user && (published || state.me?.activity || musicPublished || state.me?.music)) {
+    try { await updateDoc(doc(db, 'users', state.user.uid), { activity: deleteField(), music: deleteField() }); } catch {}
   }
-  published = undefined;
+  published = undefined; musicPublished = undefined;
 }
 
 export const myDetectedGame = () => resolveGame(detected);
@@ -74,11 +127,38 @@ export function elapsed(a) {
   return `seit ${h} Std.${min % 60 ? ` ${min % 60} Min.` : ''}`;
 }
 
-// Kurzer Text für Listen: "🎮 Spielt Valorant"
+// Was hört die Person gerade? (nur wenn online)
+export function musicOf(p) {
+  const m = p?.music;
+  if (!m?.title) return null;
+  if (p.uid && p.uid !== state.user?.uid && presenceOf(p.uid) === 'offline') return null;
+  return m;
+}
+
+// Kurzer Text für Listen: "🎮 Spielt Valorant" – sonst "🎵 Hört Song"
 export const activityLine = p => { const a = activityOf(p); return a ? `${icon('gamepad')} Spielt <b>${esc(a.name)}</b>` : ''; };
+export function statusShort(p) {
+  const a = activityOf(p); if (a) return `🎮 Spielt <b>${esc(a.name)}</b>`;
+  const m = musicOf(p); if (m) return `🎵 Hört <b>${esc(m.title)}</b>`;
+  return '';
+}
 
 // Karte im Profil
 export function activityCardHTML(p) {
+  return gameCardHTML(p) + musicCardHTML(p);
+}
+function musicCardHTML(p) {
+  const m = musicOf(p);
+  if (!m) return '';
+  const canJoin = m.app === 'Nyx Music' && p.uid !== state.user?.uid && state.listenOf?.get(p.uid);
+  return `<div class="pc-sec pc-activity pc-music"><h4>Hört gerade${m.app ? ` · ${esc(m.app)}` : ''}</h4>
+    <div class="act-card music">
+      <div class="act-cover sq">${m.cover ? `<img src="${esc(m.cover)}" alt="" loading="lazy" data-hb>` : ''}${icon('music')}</div>
+      <div class="act-txt"><b>${esc(m.title)}</b><small>${esc(m.artist || '')}</small>${canJoin ? `<button class="btn primary sm shine" data-listen-join="${esc(p.uid)}">${icon('headphones')} Mithören</button>` : ''}</div>
+      <span class="eq"><i></i><i></i><i></i></span>
+    </div></div>`;
+}
+function gameCardHTML(p) {
   const a = activityOf(p);
   if (!a) return '';
   return `<div class="pc-sec pc-activity"><h4>Spielt gerade</h4>

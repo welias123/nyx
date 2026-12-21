@@ -19,6 +19,7 @@ export const DEFAULTS = {
   streamFps: 60,
   streamAudio: true,
   showStats: true,
+  allowRemote: true, // Freunde dürfen fragen, ob sie meinen PC steuern dürfen
   // Sounds
   sounds: true,
   messageSound: true,
@@ -33,6 +34,7 @@ export const DEFAULTS = {
   compact: false,
   // Privatsphäre
   shareActivity: true,
+  shareMusic: true,
 };
 
 function load() {
