@@ -1,0 +1,885 @@
+// Sprach-/Videoanrufe & Bildschirm teilen (WebRTC, direkt von PC zu PC; Firestore nur zum Verbinden)
+import { db, doc, collection, setDoc, updateDoc, onSnapshot, addDoc, query, where, serverTimestamp, emulator } from './firebase.js';
+import { iceServers } from './firebase-config.js';
+import { state, emit } from './state.js';
+import { settings, setSetting, onSetting } from './settings-store.js';
+import { sendCallLog } from './chat.js';
+import * as snd from './sounds.js';
+import { $, el, esc, icon, toast, avatarHTML, openModal, fmtDuration, toMs } from './ui.js';
+import { desktop } from './desktop.js';
+import { inVoice, leaveVoice, renderVoiceRoomPanel } from './voice.js';
+
+// ---------- Qualitätsstufen ----------
+export const RESOLUTIONS = [
+  { key: '720', label: '720p', w: 1280, h: 720 },
+  { key: '1080', label: '1080p', w: 1920, h: 1080 },
+  { key: '1440', label: '1440p', sub: '2K', w: 2560, h: 1440 },
+  { key: 'source', label: 'Quelle', sub: 'bis 4K', w: 3840, h: 2160 },
+];
+export const FPS = [15, 30, 60];
+const BITRATE = { 720: [2.5, 3.5, 5], 1080: [4, 6, 9], 1440: [6, 10, 16], source: [8, 14, 24] }; // Mbit/s bei 15/30/60 FPS
+export function qualityOf(resKey = settings.streamRes, fps = settings.streamFps) {
+  const r = RESOLUTIONS.find(x => x.key === resKey) || RESOLUTIONS[2];
+  const br = BITRATE[r.key][FPS.indexOf(fps) < 0 ? 2 : FPS.indexOf(fps)] * 1e6;
+  return { ...r, fps, br };
+}
+
+export const callState = { muted: localStorage.getItem('nyx.muted') === '1', deaf: localStorage.getItem('nyx.deaf') === '1' };
+let C = null;             // aktueller Anruf
+if (emulator) window.__nyxDebug = { get call() { return C; } }; // nur im lokalen Testmodus
+let incomingUnsub = null;
+const incomingUI = new Map();
+let pttDown = false;
+
+export const currentPeer = () => C?.peer || null;
+export const inCall = () => !!C;
+
+// ---------- Mikrofon ----------
+export async function getMic() {
+  const audio = {
+    echoCancellation: settings.echoCancellation,
+    noiseSuppression: settings.noiseSuppression,
+    autoGainControl: settings.autoGain,
+    channelCount: 1,
+  };
+  if (settings.inputDevice !== 'default') audio.deviceId = { exact: settings.inputDevice };
+  let raw;
+  try { raw = await navigator.mediaDevices.getUserMedia({ audio }); }
+  catch (e) {
+    if (e.name === 'OverconstrainedError' || e.name === 'NotFoundError') raw = await navigator.mediaDevices.getUserMedia({ audio: true });
+    else throw e;
+  }
+  const ctx = new AudioContext();
+  const src = ctx.createMediaStreamSource(raw);
+  const gain = ctx.createGain(); gain.gain.value = settings.inputVolume / 100;
+  const analyser = ctx.createAnalyser(); analyser.fftSize = 512;
+  const dest = ctx.createMediaStreamDestination();
+  src.connect(gain); gain.connect(analyser); gain.connect(dest);
+  return { raw, ctx, gain, analyser, track: dest.stream.getAudioTracks()[0] };
+}
+
+export function level(an) {
+  if (!an) return 0;
+  const buf = new Uint8Array(an.fftSize);
+  an.getByteTimeDomainData(buf);
+  let s = 0; for (const v of buf) { const x = (v - 128) / 128; s += x * x; }
+  return Math.sqrt(s / buf.length);
+}
+
+export function micShouldBeOn() {
+  return !callState.muted && !callState.deaf && (!settings.pushToTalk || pttDown);
+}
+function applyMic() {
+  if (C?.mic) C.mic.track.enabled = micShouldBeOn();
+  sendState();
+  emit('micstate');
+}
+
+function applyOutput() {
+  if (!C) return;
+  const vol = settings.outputVolume / 100;
+  for (const [a, k] of [[C.audioEl, 'peerVol'], [C.screenAudioEl, 'streamVol']]) {
+    a.muted = callState.deaf;
+    a.volume = Math.min(1, vol * (C[k] ?? 1));
+    if (a.setSinkId) a.setSinkId(settings.outputDevice === 'default' ? '' : settings.outputDevice).catch(() => {});
+  }
+}
+
+export function toggleMute() {
+  if (callState.deaf) { toggleDeaf(); return; }
+  callState.muted = !callState.muted;
+  localStorage.setItem('nyx.muted', callState.muted ? '1' : '0');
+  callState.muted ? snd.mute() : snd.unmute();
+  applyMic(); emit('audio'); renderStage(); renderVoicePanel();
+}
+export function toggleDeaf() {
+  callState.deaf = !callState.deaf;
+  localStorage.setItem('nyx.deaf', callState.deaf ? '1' : '0');
+  callState.deaf ? snd.deafen() : snd.undeafen();
+  applyMic(); applyOutput(); emit('audio'); renderStage(); renderVoicePanel();
+}
+
+export function initCallHotkeys() {
+  if (initCallHotkeys.done) return;
+  initCallHotkeys.done = true;
+  const isTyping = t => t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable);
+  addEventListener('keydown', e => {
+    if (settings.pushToTalk && e.code === settings.pttKey && !isTyping(e.target) && !pttDown) { pttDown = true; applyMic(); renderStage(); }
+    if (e.ctrlKey && e.shiftKey && !desktop) {
+      if (e.code === 'KeyM') { e.preventDefault(); toggleMute(); }
+      if (e.code === 'KeyD') { e.preventDefault(); toggleDeaf(); }
+    }
+  });
+  addEventListener('keyup', e => { if (settings.pushToTalk && e.code === settings.pttKey) { pttDown = false; applyMic(); renderStage(); } });
+  addEventListener('blur', () => { if (pttDown) { pttDown = false; applyMic(); } });
+  desktop?.onHotkey(a => { if (a === 'mute') toggleMute(); if (a === 'deafen') toggleDeaf(); });
+
+  onSetting(async k => {
+    if (!C) return;
+    if (k === 'inputVolume') C.mic.gain.gain.value = settings.inputVolume / 100;
+    if (['outputDevice', 'outputVolume'].includes(k)) applyOutput();
+    if (k === 'pushToTalk') applyMic();
+    if (['inputDevice', 'noiseSuppression', 'echoCancellation', 'autoGain'].includes(k)) refreshMic();
+  });
+  addEventListener('beforeunload', () => { if (C) updateDoc(C.ref, { status: 'ended' }).catch(() => {}); });
+}
+
+async function refreshMic() {
+  if (!C) return;
+  try {
+    const m = await getMic();
+    const old = C.mic;
+    C.mic = m;
+    await C.tx[0].sender.replaceTrack(m.track);
+    applyMic();
+    old.raw.getTracks().forEach(t => t.stop()); old.ctx.close().catch(() => {});
+  } catch (e) { toast(`Mikrofon wechseln fehlgeschlagen: ${e.message}`, 'error'); }
+}
+
+// ---------- Peer-Verbindung ----------
+function newCall({ id, ref, role, peer, mic, video }) {
+  const c = {
+    id, ref, role, peer, mic, video,
+    pc: null, dc: null, tx: [], cam: null, screen: null, screenQ: null,
+    remote: {}, remoteState: { mic: true, deaf: false, cam: false, screen: false },
+    status: role === 'caller' ? 'ringing' : 'connecting',
+    startedAt: null, unsubs: [], timers: [], candQueue: [], remoteCandQueue: [], docReady: role === 'callee',
+    peerVol: 1, streamVol: 1, stats: {},
+    audioEl: Object.assign(document.createElement('audio'), { autoplay: true }),
+    screenAudioEl: Object.assign(document.createElement('audio'), { autoplay: true }),
+  };
+  document.body.append(c.audioEl, c.screenAudioEl);
+  return c;
+}
+
+function createPC() {
+  const pc = new RTCPeerConnection({ iceServers, bundlePolicy: 'max-bundle' });
+  pc.onicecandidate = e => { if (e.candidate) pushCandidate(e.candidate.toJSON()); };
+  pc.ontrack = e => onRemoteTrack(e, pc);
+  pc.onconnectionstatechange = () => onConnState(pc.connectionState);
+  return pc;
+}
+
+function pushCandidate(cand) {
+  if (!C) return;
+  if (!C.docReady) { C.candQueue.push(cand); return; }
+  addDoc(collection(C.ref, C.role === 'caller' ? 'callerCandidates' : 'calleeCandidates'), cand).catch(e => console.warn('cand', e));
+}
+function flushCandidates() { const q = C.candQueue; C.candQueue = []; q.forEach(pushCandidate); }
+
+async function addRemoteCandidate(cand) {
+  if (!C) return;
+  if (!C.pc.remoteDescription) { C.remoteCandQueue.push(cand); return; }
+  try { await C.pc.addIceCandidate(cand); } catch (e) { console.warn('addIceCandidate', e); }
+}
+async function flushRemoteCandidates() { const q = C.remoteCandQueue; C.remoteCandQueue = []; for (const c of q) await addRemoteCandidate(c); }
+
+const KINDS = ['audio', 'cam', 'screen', 'screenAudio'];
+function onRemoteTrack(e, pc) {
+  if (!C) return;
+  const idx = pc.getTransceivers().indexOf(e.transceiver);
+  const kind = KINDS[idx];
+  if (!kind) return;
+  const ms = new MediaStream([e.track]);
+  C.remote[kind] = ms;
+  if (kind === 'audio') {
+    C.audioEl.srcObject = ms;
+    try { const src = C.mic.ctx.createMediaStreamSource(ms); C.peerAnalyser = C.mic.ctx.createAnalyser(); C.peerAnalyser.fftSize = 512; src.connect(C.peerAnalyser); } catch {}
+  }
+  if (kind === 'screenAudio') C.screenAudioEl.srcObject = ms;
+  if (kind === 'cam') C.stageEl.querySelector('[data-tile="peer"] video').srcObject = ms;
+  if (kind === 'screen') C.stageEl.querySelector('[data-tile="peer-screen"] video').srcObject = ms;
+  applyOutput();
+}
+
+function setupDC(dc) {
+  C.dc = dc;
+  dc.onopen = () => sendState();
+  dc.onmessage = e => {
+    try {
+      const m = JSON.parse(e.data);
+      if (m.t === 'state' && C) {
+        const before = C.remoteState;
+        C.remoteState = m;
+        if (m.screen && !before.screen) { snd.streamStart(); toast(`${peerName()} streamt jetzt ${m.q ? `in ${m.q}` : ''}`, 'info'); }
+        if (!m.screen && before.screen) snd.streamStop();
+        renderStage(); renderVoicePanel();
+      }
+    } catch {}
+  };
+}
+
+function sendState() {
+  if (C?.dc?.readyState !== 'open') return;
+  C.dc.send(JSON.stringify({
+    t: 'state', mic: micShouldBeOn(), deaf: callState.deaf, cam: !!C.cam, screen: !!C.screen,
+    q: C.screen ? `${C.screenQ.label} · ${C.screenQ.fps} FPS` : null,
+  }));
+}
+
+function onConnState(s) {
+  if (!C) return;
+  if (s === 'connected') {
+    if (!C.startedAt) { C.startedAt = Date.now(); snd.join(); }
+    C.status = 'connected';
+    applyEncodings();
+  }
+  if (s === 'disconnected') C.status = 'reconnecting';
+  if (s === 'failed') {
+    toast('Verbindung fehlgeschlagen. Bei manchen Netzwerken braucht man einen TURN-Server (README → „Anrufe verbinden nicht“).', 'error', 9000);
+    hangup();
+    return;
+  }
+  renderStage(); renderVoicePanel(); emit('call');
+}
+
+export async function setEncoding(sender, br, fps, pref, scale = 1, prio = 'high') {
+  if (!sender?.track) return;
+  try {
+    const p = sender.getParameters();
+    if (!p.encodings?.length) p.encodings = [{}];
+    p.encodings[0].maxBitrate = br;
+    p.encodings[0].maxFramerate = fps;
+    p.encodings[0].scaleResolutionDownBy = scale;
+    p.encodings[0].priority = prio;      // Stream bekommt Vorrang vor der Kamera (wie bei Discord)
+    p.encodings[0].networkPriority = prio;
+    await sender.setParameters(p);
+  } catch (e) { console.warn('setParameters', e); }
+  if (pref) {
+    try { const p = sender.getParameters(); p.degradationPreference = pref; await sender.setParameters(p); } catch {}
+  }
+}
+// Bildschirm-Streams bevorzugt in H.264: Das kodiert die Grafikkarte (NVIDIA NVENC, Intel Quick Sync, AMD AMF)
+// statt der CPU – gemessen: gleiche Qualität, deutlich weniger CPU-Last, mehr FPS bei 1440p/4K.
+export function preferH264(tx) {
+  try {
+    if (!tx?.setCodecPreferences) return;
+    const canSend = (RTCRtpSender.getCapabilities('video')?.codecs || []).some(c => c.mimeType === 'video/H264');
+    const recv = RTCRtpReceiver.getCapabilities('video')?.codecs || [];
+    const h264 = recv.filter(c => c.mimeType === 'video/H264' && /packetization-mode=1/.test(c.sdpFmtpLine || ''));
+    if (!canSend || !h264.length) return;
+    tx.setCodecPreferences([...h264, ...recv.filter(c => !h264.includes(c))]);
+  } catch (e) { console.warn('codec prefs', e); }
+}
+
+// WebRTC startet normalerweise mit ~0,3 Mbit/s und regelt nur langsam hoch – ein 2K-Stream wäre
+// dann die ersten 10–20 Sekunden matschig. Diese Codec-Hinweise lassen ihn sofort mit hoher Bitrate starten.
+const START_KBPS = 10000, MAX_KBPS = 40000;
+export function boostSdp(desc) {
+  if (!desc?.sdp) return desc;
+  const extra = `x-google-start-bitrate=${START_KBPS};x-google-max-bitrate=${MAX_KBPS}`;
+  const sdp = desc.sdp.split(/\r\n(?=m=)/).map(sec => {
+    if (!sec.startsWith('m=video')) return sec;
+    const pts = [...sec.matchAll(/^a=rtpmap:(\d+) (VP8|VP9|H264|AV1)\//gm)].map(m => m[1]);
+    for (const pt of pts) {
+      const fmtp = new RegExp(`^a=fmtp:${pt} (.*)$`, 'm');
+      if (fmtp.test(sec)) sec = sec.replace(fmtp, (line, p) => p.includes('x-google-start-bitrate') ? line : `a=fmtp:${pt} ${p};${extra}`);
+      else sec = sec.replace(new RegExp(`^(a=rtpmap:${pt} .*)$`, 'm'), `$1\r\na=fmtp:${pt} ${extra}`);
+    }
+    return sec;
+  }).join('\r\n');
+  return { type: desc.type, sdp };
+}
+
+function applyEncodings() {
+  if (!C) return;
+  if (C.cam) setEncoding(C.tx[1].sender, 2_500_000, 30, 'balanced', 1, 'low');
+  if (C.screen) setEncoding(C.tx[2].sender, C.screenQ.br, C.screenQ.fps, C.screenQ.fps >= 60 ? 'maintain-framerate' : 'maintain-resolution', C.screenScale);
+  setEncoding(C.tx[0].sender, 128_000, undefined);
+}
+
+// ---------- Anrufen ----------
+export async function startCall(peerUid, withVideo = false) {
+  if (C) { if (C.peer === peerUid) return; return toast('Du bist schon in einem Anruf.', 'warn'); }
+  const peer = state.friends.get(peerUid);
+  if (!peer) return;
+  if (inVoice()) await leaveVoice();
+  let mic;
+  try { mic = await getMic(); }
+  catch (e) { return toast(`Kein Zugriff aufs Mikrofon: ${e.message}`, 'error', 6000); }
+
+  const ref = doc(collection(db, 'calls'));
+  C = newCall({ id: ref.id, ref, role: 'caller', peer: peerUid, mic, video: withVideo });
+  buildStage();
+  const pc = C.pc = createPC();
+  C.tx = [
+    pc.addTransceiver(mic.track, { direction: 'sendrecv' }),
+    pc.addTransceiver('video', { direction: 'sendrecv' }),
+    pc.addTransceiver('video', { direction: 'sendrecv' }),
+    pc.addTransceiver('audio', { direction: 'sendrecv' }),
+  ];
+  preferH264(C.tx[2]);
+  setupDC(pc.createDataChannel('ctrl'));
+  applyMic();
+  attachStage(); renderVoicePanel(); emit('call');
+
+  try {
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    await setDoc(ref, {
+      caller: state.user.uid, callee: peerUid,
+      callerName: state.me.displayName, callerUsername: state.me.username,
+      video: withVideo, status: 'ringing',
+      offer: { type: offer.type, sdp: offer.sdp },
+      createdAt: serverTimestamp(),
+    });
+  } catch (e) {
+    console.error(e);
+    toast(`Anruf konnte nicht gestartet werden: ${e.message}`, 'error', 6000);
+    finish('error');
+    return;
+  }
+  if (!C || C.ref !== ref) return;
+  C.docReady = true; flushCandidates();
+  snd.startRingback();
+
+  C.unsubs.push(onSnapshot(ref, s => onCallDoc(s.data())));
+  C.unsubs.push(onSnapshot(collection(ref, 'calleeCandidates'), s => s.docChanges().forEach(ch => ch.type === 'added' && addRemoteCandidate(ch.doc.data()))));
+  C.timers.push(setTimeout(() => {
+    if (C?.ref === ref && C.status === 'ringing') {
+      updateDoc(ref, { status: 'missed' }).catch(() => {});
+      toast(`${peer.displayName} geht nicht ran.`, 'info');
+      finish('missed');
+    }
+  }, 45000));
+  if (withVideo) toggleCam(true);
+}
+
+async function onCallDoc(d) {
+  if (!C || !d) return;
+  if (C.role === 'caller' && d.answer && !C.pc.currentRemoteDescription) {
+    snd.stopRingback();
+    C.status = 'connecting';
+    try { await C.pc.setRemoteDescription(boostSdp(d.answer)); await flushRemoteCandidates(); }
+    catch (e) { console.error(e); toast('Verbindung fehlgeschlagen.', 'error'); hangup(); return; }
+    renderStage(); renderVoicePanel();
+  }
+  if (d.status === 'declined') { toast(`${peerName()} hat abgelehnt.`, 'info'); finish('declined'); }
+  else if (d.status === 'busy') { toast(`${peerName()} ist gerade in einem anderen Anruf.`, 'info'); finish('busy'); }
+  else if (d.status === 'ended' || d.status === 'missed') finish('ended');
+}
+
+// ---------- Eingehende Anrufe ----------
+export function startCallListener() {
+  const q = query(collection(db, 'calls'), where('callee', '==', state.user.uid), where('status', '==', 'ringing'));
+  incomingUnsub = onSnapshot(q, snap => {
+    snap.docChanges().forEach(ch => {
+      const d = ch.doc.data({ serverTimestamps: 'estimate' });
+      if (ch.type === 'added') {
+        const age = Date.now() - (toMs(d.createdAt) || Date.now());
+        if (age > 50000) return;
+        if (C) { updateDoc(ch.doc.ref, { status: 'busy' }).catch(() => {}); return; }
+        showIncoming(ch.doc.id, d);
+      }
+      if (ch.type === 'removed') hideIncoming(ch.doc.id, true);
+    });
+  }, err => console.warn('calls', err));
+}
+export function stopCallListener() {
+  incomingUnsub?.(); incomingUnsub = null;
+  [...incomingUI.keys()].forEach(id => hideIncoming(id));
+}
+
+function showIncoming(id, d) {
+  const f = state.friends.get(d.caller) || { uid: d.caller, displayName: d.callerName };
+  incomingUI.set(id, { box: null, d, f });
+  openIncomingPopup(id);
+  if (state.myPresence !== 'dnd') snd.startRingtone();
+  desktop?.win.flash(true);
+  if (settings.desktopNotifs && (document.hidden || !document.hasFocus()) && Notification.permission === 'granted') {
+    const n = new Notification(`${f.displayName} ruft an`, { body: 'Klicke, um Nyx zu öffnen', icon: 'assets/icon.png', silent: true, requireInteraction: true });
+    n.onclick = () => { desktop?.win.show(); window.focus(); openIncomingPopup(id); };
+  }
+  emit('incoming');
+}
+
+// Das große Anruf-Fenster (kann mit X geschlossen werden – der Anruf bleibt offen)
+function openIncomingPopup(id) {
+  const ui = incomingUI.get(id);
+  if (!ui || ui.box) return;
+  const { d, f } = ui;
+  const box = el(`<div class="incoming-call">
+    <div class="ic-card">
+      <button class="ic-close" data-i="dismiss" title="Fenster schließen – du kannst oben im Chat noch annehmen">${icon('x')}</button>
+      <div class="ic-av">${avatarHTML(f, 96)}<span class="call-ring r1"></span><span class="call-ring r2"></span><span class="call-ring r3"></span></div>
+      <h3>${esc(f.displayName)}</h3>
+      <p class="muted">${d.video ? 'Videoanruf' : 'Sprachanruf'} · ruft dich an…</p>
+      <div class="ic-btns">
+        <button class="call-btn decline" data-i="decline" title="Ablehnen">${icon('phone')}</button>
+        <button class="call-btn accept" data-i="accept" title="Annehmen">${icon('phone')}</button>
+        <button class="call-btn accept video" data-i="video" title="Mit Video annehmen">${icon('video')}</button>
+      </div>
+    </div></div>`);
+  ui.box = box;
+  document.body.appendChild(box);
+  requestAnimationFrame(() => box.classList.add('show'));
+  box.addEventListener('click', e => {
+    const a = e.target.closest('[data-i]')?.dataset.i;
+    if (a) handleIncoming(id, a);
+    else if (e.target === box) handleIncoming(id, 'dismiss'); // Klick daneben = auch schließen
+  });
+}
+
+function closePopup(ui) {
+  if (!ui?.box) return;
+  const b = ui.box; ui.box = null;
+  b.classList.remove('show');
+  setTimeout(() => b.remove(), 300);
+}
+
+// Annehmen / Ablehnen / nur Fenster schließen – auch von der Leiste im Chat aus
+export function handleIncoming(id, action) {
+  const ui = incomingUI.get(id);
+  if (!ui) return;
+  if (action === 'dismiss') {
+    closePopup(ui);
+    ui.dismissed = true;
+    if ([...incomingUI.values()].every(x => x.dismissed)) snd.stopRingtone();
+    emit('incoming');
+    toast(`Du kannst den Anruf von ${ui.f.displayName} oben im Chat noch annehmen.`, 'info', 4000);
+  }
+  if (action === 'decline') { updateDoc(doc(db, 'calls', id), { status: 'declined' }).catch(() => {}); hideIncoming(id); }
+  if (action === 'accept' || action === 'video') acceptCall(id, ui.d, action === 'video');
+}
+
+// Klingelt gerade ein Anruf von dieser Person? → { id, video }
+export function incomingFrom(uid) {
+  for (const [id, ui] of incomingUI) if (ui.d.caller === uid) return { id, video: !!ui.d.video };
+  return null;
+}
+
+function hideIncoming(id, remote = false) {
+  const ui = incomingUI.get(id);
+  if (!ui) return;
+  incomingUI.delete(id);
+  closePopup(ui);
+  if (![...incomingUI.values()].some(x => !x.dismissed)) snd.stopRingtone();
+  if (remote && C?.id !== id) toast(`Verpasster Anruf von ${ui.f.displayName}`, 'info', 6000);
+  emit('incoming');
+}
+
+async function acceptCall(id, d, withVideo) {
+  hideIncoming(id);
+  if (C) return;
+  if (inVoice()) await leaveVoice();
+  let mic;
+  try { mic = await getMic(); }
+  catch (e) {
+    toast(`Kein Zugriff aufs Mikrofon: ${e.message}`, 'error', 6000);
+    updateDoc(doc(db, 'calls', id), { status: 'declined' }).catch(() => {});
+    return;
+  }
+  const ref = doc(db, 'calls', id);
+  C = newCall({ id, ref, role: 'callee', peer: d.caller, mic, video: withVideo });
+  buildStage();
+  const pc = C.pc = createPC();
+  pc.ondatachannel = e => setupDC(e.channel);
+  try {
+    await pc.setRemoteDescription(boostSdp(d.offer));
+    C.tx = pc.getTransceivers();
+    C.tx.forEach(t => { t.direction = 'sendrecv'; });
+    preferH264(C.tx[2]);
+    await C.tx[0].sender.replaceTrack(mic.track);
+    applyMic();
+    const answer = await pc.createAnswer();
+    await pc.setLocalDescription(answer);
+    await updateDoc(ref, { answer: { type: answer.type, sdp: answer.sdp }, status: 'accepted', acceptedAt: serverTimestamp() });
+  } catch (e) {
+    console.error(e);
+    toast(`Annehmen fehlgeschlagen: ${e.message}`, 'error');
+    finish('error');
+    return;
+  }
+  C.unsubs.push(onSnapshot(ref, s => onCallDoc(s.data())));
+  C.unsubs.push(onSnapshot(collection(ref, 'callerCandidates'), s => s.docChanges().forEach(ch => ch.type === 'added' && addRemoteCandidate(ch.doc.data()))));
+  emit('openChat', d.caller);
+  attachStage(); renderVoicePanel(); emit('call');
+  if (withVideo) toggleCam(true);
+}
+
+// ---------- Auflegen ----------
+export async function hangup() {
+  if (!C) return;
+  const c = C;
+  const status = c.role === 'caller' && !c.startedAt && c.status === 'ringing' ? 'missed' : 'ended';
+  try { await updateDoc(c.ref, { status, endedAt: serverTimestamp() }); } catch {}
+  finish(status);
+}
+export async function hangupIfAny() { if (C) await hangup(); }
+
+function finish(reason) {
+  const c = C;
+  if (!c) return;
+  C = null;
+  c.unsubs.forEach(u => { try { u(); } catch {} });
+  c.timers.forEach(t => { clearTimeout(t); clearInterval(t); });
+  snd.stopRingback();
+  try { c.pc?.close(); } catch {}
+  c.mic?.raw.getTracks().forEach(t => t.stop());
+  c.mic?.ctx.close().catch(() => {});
+  c.cam?.getTracks().forEach(t => t.stop());
+  c.screen?.getTracks().forEach(t => t.stop());
+  c.audioEl.remove(); c.screenAudioEl.remove();
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  c.stageEl?.remove();
+  if (c.startedAt) snd.leave();
+  if (c.role === 'caller' && reason !== 'error') {
+    sendCallLog(c.peer, { missed: !c.startedAt, duration: c.startedAt ? Date.now() - c.startedAt : 0 });
+  }
+  renderVoicePanel(); emit('call');
+}
+
+// ---------- Kamera ----------
+export async function toggleCam(force) {
+  if (!C) return;
+  const on = force ?? !C.cam;
+  try {
+    if (on && !C.cam) {
+      const video = { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } };
+      if (settings.videoDevice !== 'default') video.deviceId = { exact: settings.videoDevice };
+      const s = await navigator.mediaDevices.getUserMedia({ video });
+      if (!C) { s.getTracks().forEach(t => t.stop()); return; }
+      C.cam = s;
+      await C.tx[1].sender.replaceTrack(s.getVideoTracks()[0]);
+      C.stageEl.querySelector('[data-tile="me"] video').srcObject = s;
+      setEncoding(C.tx[1].sender, 2_500_000, 30, 'balanced', 1, 'low');
+    } else if (!on && C.cam) {
+      await C.tx[1].sender.replaceTrack(null);
+      C.cam.getTracks().forEach(t => t.stop());
+      C.cam = null;
+    }
+  } catch (e) { toast(`Kamera: ${e.message}`, 'error'); }
+  sendState(); renderStage(); renderVoicePanel();
+}
+
+// ---------- Bildschirm teilen ----------
+export function openStreamDialog() {
+  if (!C) return;
+  if (C.screen) { stopScreen(); return; }
+  openStreamPicker((stream, q) => startScreen(stream, q));
+}
+
+// Auswahl: Bildschirm/Fenster + Qualität. Wird von Anrufen und Sprachkanälen benutzt.
+export function openStreamPicker(onPicked) {
+  let res = settings.streamRes, fps = settings.streamFps, audio = settings.streamAudio;
+  let sources = [], selected = null, tab = 'screen';
+
+  const { el: m, close } = openModal(`
+    <div class="modal-head"><h3>${icon('screen')} Bildschirm übertragen</h3><button class="icon-btn sm" data-close>${icon('x')}</button></div>
+    <div class="modal-body">
+      ${desktop ? `
+        <div class="seg small" id="src-tabs"><button data-t="screen" class="active">Bildschirme</button><button data-t="window">Anwendungen</button></div>
+        <div class="src-grid" id="src-grid"><div class="src-loading"><div class="loader-ring sm"></div>Suche Bildschirme…</div></div>`
+      : `<p class="muted small">Im nächsten Schritt wählst du, was du teilst: einen <b>Tab</b>, ein <b>Fenster</b> oder einen <b>ganzen Bildschirm</b>.</p>`}
+      <div class="q-row"><span class="q-label">Auflösung</span><div class="q-opts" id="q-res">${RESOLUTIONS.map(r => `<button data-r="${r.key}" class="${r.key === res ? 'active' : ''}">${r.label}${r.sub ? `<small>${r.sub}</small>` : ''}</button>`).join('')}</div></div>
+      <div class="q-row"><span class="q-label">Bildrate</span><div class="q-opts" id="q-fps">${FPS.map(f => `<button data-f="${f}" class="${f === fps ? 'active' : ''}">${f} FPS</button>`).join('')}</div></div>
+      <label class="toggle-row"><span><b>Ton übertragen</b><small class="muted">Spiel-/PC-Sound mitsenden (nur bei ganzem Bildschirm)</small></span>
+        <input type="checkbox" class="switch" id="q-audio" ${audio ? 'checked' : ''}></label>
+      <p class="q-info muted small" id="q-info"></p>
+    </div>
+    <div class="modal-foot"><button class="btn ghost" data-close>Abbrechen</button><button class="btn primary shine" id="go-live">${icon('live')} Live gehen</button></div>`,
+    { cls: 'stream-modal' });
+
+  const info = m.querySelector('#q-info');
+  const updInfo = () => {
+    const q = qualityOf(res, fps);
+    info.textContent = `${q.label}${q.sub ? ' (' + q.sub + ')' : ''} · ${fps} FPS · bis ${(q.br / 1e6).toFixed(0)} Mbit/s Upload. ${q.br >= 10e6 ? 'Für 2K/60 brauchst du ca. 15+ Mbit/s Upload.' : ''}`;
+  };
+  updInfo();
+  m.querySelector('#q-res').addEventListener('click', e => { const b = e.target.closest('[data-r]'); if (!b) return; res = b.dataset.r; m.querySelectorAll('[data-r]').forEach(x => x.classList.toggle('active', x === b)); setSetting('streamRes', res); updInfo(); });
+  m.querySelector('#q-fps').addEventListener('click', e => { const b = e.target.closest('[data-f]'); if (!b) return; fps = Number(b.dataset.f); m.querySelectorAll('[data-f]').forEach(x => x.classList.toggle('active', x === b)); setSetting('streamFps', fps); updInfo(); });
+  m.querySelector('#q-audio').addEventListener('change', e => { audio = e.target.checked; setSetting('streamAudio', audio); });
+
+  if (desktop) {
+    const grid = m.querySelector('#src-grid');
+    const renderSrc = () => {
+      const list = sources.filter(s => s.type === tab);
+      grid.innerHTML = list.map(s => `<button class="src ${selected?.id === s.id ? 'active' : ''}" data-s="${esc(s.id)}">
+        <div class="src-thumb">${s.thumb ? `<img src="${s.thumb}" alt="">` : icon(s.type === 'screen' ? 'monitor' : 'image')}</div>
+        <div class="src-name">${s.icon ? `<img class="src-ic" src="${s.icon}" alt="">` : ''}<span>${esc(s.name)}</span></div>
+        ${s.type === 'screen' ? `<div class="src-meta">${s.primary ? '<b class="pill">Hauptbildschirm</b>' : ''}${s.width ? `${s.width}×${s.height}` : ''}${s.hz ? ` · ${s.hz} Hz` : ''}</div>` : ''}
+      </button>`).join('') || `<p class="muted pad">Keine ${tab === 'screen' ? 'Bildschirme' : 'Fenster'} gefunden.</p>`;
+    };
+    desktop.screen.sources().then(list => {
+      sources = list;
+      selected = list.find(s => s.primary) || list.find(s => s.type === 'screen') || list[0] || null;
+      renderSrc();
+    }).catch(e => { grid.innerHTML = `<p class="bad pad">Konnte Bildschirme nicht laden: ${esc(e.message)}</p>`; });
+    grid.addEventListener('click', e => { const b = e.target.closest('[data-s]'); if (!b) return; selected = sources.find(s => s.id === b.dataset.s); renderSrc(); });
+    grid.addEventListener('dblclick', e => { if (e.target.closest('[data-s]')) m.querySelector('#go-live').click(); });
+    m.querySelector('#src-tabs').addEventListener('click', e => {
+      const b = e.target.closest('[data-t]'); if (!b) return;
+      tab = b.dataset.t; m.querySelectorAll('#src-tabs button').forEach(x => x.classList.toggle('active', x === b));
+      if (selected?.type !== tab) selected = sources.find(s => s.type === tab && s.primary) || sources.find(s => s.type === tab) || null;
+      renderSrc();
+    });
+  }
+
+  m.querySelector('#go-live').addEventListener('click', () => {
+    if (desktop && !selected) return toast('Wähle zuerst einen Bildschirm oder ein Fenster.', 'warn');
+    const q = qualityOf(res, fps);
+    // Wichtig: Capture direkt im Klick starten (Browser verlangen eine Nutzer-Aktion)
+    const p = desktop ? captureDesktop(selected, q, audio) : captureBrowser(q, audio);
+    close();
+    p.then(stream => stream && onPicked(stream, q)).catch(e => {
+      if (e?.name !== 'NotAllowedError' && e?.name !== 'AbortError') toast(`Bildschirm teilen fehlgeschlagen: ${e.message}`, 'error', 6000);
+    });
+  });
+}
+
+async function captureDesktop(src, q, audio) {
+  // Ganze Bildschirme in nativer Auflösung aufnehmen (max. 4K) und erst im Encoder verkleinern:
+  // Das Verkleinern beim Aufnehmen kostet viel CPU (gemessen 4K→1440p: 30 statt 44 FPS).
+  const native = src.type === 'screen' && src.width && src.height;
+  const capW = native ? Math.min(src.width, 3840) : q.w;
+  const capH = native ? Math.min(src.height, 2160) : q.h;
+  const mandatory = { chromeMediaSource: 'desktop', chromeMediaSourceId: src.id, maxFrameRate: q.fps, maxWidth: capW, maxHeight: capH };
+  const wantAudio = audio && src.type === 'screen';
+  try {
+    return await navigator.mediaDevices.getUserMedia({ video: { mandatory }, audio: wantAudio ? { mandatory: { chromeMediaSource: 'desktop' } } : false });
+  } catch (e) {
+    console.warn('desktop capture', e);
+    if (wantAudio) {
+      try {
+        const s = await navigator.mediaDevices.getUserMedia({ video: { mandatory }, audio: false });
+        toast('PC-Sound konnte nicht aufgenommen werden – Stream läuft ohne Ton.', 'warn');
+        return s;
+      } catch {}
+    }
+    await desktop.screen.select({ id: src.id, audio: wantAudio });
+    return navigator.mediaDevices.getDisplayMedia({ video: { width: { ideal: q.w }, height: { ideal: q.h }, frameRate: { ideal: q.fps, max: q.fps } }, audio: wantAudio });
+  }
+}
+
+function captureBrowser(q, audio) {
+  return navigator.mediaDevices.getDisplayMedia({
+    video: { width: { ideal: q.w }, height: { ideal: q.h }, frameRate: { ideal: q.fps, max: q.fps }, displaySurface: 'monitor' },
+    audio: audio ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false, suppressLocalAudioPlayback: false } : false,
+    selfBrowserSurface: 'exclude', surfaceSwitching: 'include', systemAudio: 'include', monitorTypeSurfaces: 'include',
+  });
+}
+
+async function startScreen(stream, q) {
+  if (!C) { stream.getTracks().forEach(t => t.stop()); return; }
+  if (C.screen) C.screen.getTracks().forEach(t => t.stop());
+  const vt = stream.getVideoTracks()[0];
+  vt.contentHint = q.fps >= 60 ? 'motion' : 'detail';
+  vt.onended = () => stopScreen();
+  // Auf Zielauflösung herunterskalieren (Seitenverhältnis bleibt, nie hochskalieren)
+  const st = vt.getSettings();
+  const scale = st.width && st.height ? Math.max(1, st.width / q.w, st.height / q.h) : 1;
+  C.screen = stream; C.screenQ = q; C.screenScale = scale;
+  await C.tx[2].sender.replaceTrack(vt);
+  const at = stream.getAudioTracks()[0];
+  await C.tx[3].sender.replaceTrack(at || null);
+  C.stageEl.querySelector('[data-tile="my-screen"] video').srcObject = new MediaStream([vt]);
+  await setEncoding(C.tx[2].sender, q.br, q.fps, q.fps >= 60 ? 'maintain-framerate' : 'maintain-resolution', scale);
+  snd.streamStart();
+  sendState(); renderStage(); renderVoicePanel();
+}
+
+export async function stopScreen() {
+  if (!C?.screen) return;
+  const s = C.screen;
+  C.screen = null;
+  s.getTracks().forEach(t => t.stop());
+  try { await C.tx[2].sender.replaceTrack(null); await C.tx[3].sender.replaceTrack(null); } catch {}
+  snd.streamStop();
+  sendState(); renderStage(); renderVoicePanel();
+}
+
+// ---------- Anruf-Bühne (UI) ----------
+const peerName = () => state.friends.get(C?.peer)?.displayName || 'Dein Freund';
+
+function buildStage() {
+  const peer = state.friends.get(C.peer) || { uid: C.peer, displayName: '?' };
+  C.stageEl = el(`<div class="call-stage">
+    <div class="stage-top"><span class="cs-status"></span><span class="cs-timer"></span><div class="mh-spacer"></div>
+      <button class="icon-btn sm" data-c="fs" title="Vollbild">${icon('maximize')}</button></div>
+    <div class="stage-main">
+      <div class="tile screen-tile" data-tile="peer-screen" hidden>
+        <video autoplay playsinline></video>
+        <div class="tile-badge live">${icon('live')} LIVE</div><div class="stream-stats"></div>
+        <div class="tile-name">${icon('screen')}<span>${esc(peer.displayName)}s Bildschirm</span></div>
+        <div class="tile-tools"><label class="vol" title="Stream-Lautstärke">${icon('volume')}<input type="range" min="0" max="100" value="100" data-c="svol"></label>
+          <button class="icon-btn sm" data-c="tile-fs" title="Vollbild">${icon('maximize')}</button></div>
+      </div>
+      <div class="tile screen-tile mine" data-tile="my-screen" hidden>
+        <video autoplay playsinline muted></video>
+        <div class="tile-badge live">${icon('live')} LIVE</div><div class="stream-stats"></div>
+        <div class="tile-name">${icon('screen')}<span>Dein Stream</span></div>
+        <div class="tile-tools"><button class="icon-btn sm" data-c="tile-fs" title="Vollbild">${icon('maximize')}</button></div>
+      </div>
+      <div class="tile user-tile" data-tile="peer">
+        <video autoplay playsinline></video>
+        <div class="tile-av">${avatarHTML(peer, 84)}</div>
+        <div class="tile-name"><span>${esc(peer.displayName)}</span><i class="mic-off">${icon('micOff')}</i></div>
+        <div class="tile-tools"><label class="vol" title="Lautstärke">${icon('volume')}<input type="range" min="0" max="100" value="100" data-c="pvol"></label></div>
+      </div>
+      <div class="tile user-tile" data-tile="me">
+        <video autoplay playsinline muted class="mirror"></video>
+        <div class="tile-av">${avatarHTML(state.me, 84)}</div>
+        <div class="tile-name"><span>${esc(state.me.displayName)}</span><i class="mic-off">${icon('micOff')}</i></div>
+      </div>
+    </div>
+    <div class="stage-controls">
+      <button class="ctrl" data-c="mic"></button>
+      <button class="ctrl" data-c="deaf"></button>
+      <button class="ctrl" data-c="cam"></button>
+      <button class="ctrl" data-c="screen"></button>
+      <button class="ctrl hang" data-c="hangup" title="Auflegen">${icon('phone')}</button>
+    </div>
+  </div>`);
+
+  C.stageEl.addEventListener('click', e => {
+    const c = e.target.closest('[data-c]')?.dataset.c;
+    if (c === 'mic') toggleMute();
+    if (c === 'deaf') toggleDeaf();
+    if (c === 'cam') toggleCam();
+    if (c === 'screen') openStreamDialog();
+    if (c === 'hangup') hangup();
+    if (c === 'fs') toggleFs(C.stageEl);
+    if (c === 'tile-fs') toggleFs(e.target.closest('.tile'));
+  });
+  C.stageEl.addEventListener('dblclick', e => { const t = e.target.closest('.screen-tile'); if (t) toggleFs(t); });
+  C.stageEl.addEventListener('input', e => {
+    if (e.target.dataset.c === 'pvol') C.peerVol = e.target.value / 100;
+    if (e.target.dataset.c === 'svol') C.streamVol = e.target.value / 100;
+    applyOutput();
+  });
+
+  // Sprech-Anzeige + Statistik
+  C.timers.push(setInterval(() => {
+    if (!C) return;
+    const me = level(C.mic.analyser) > 0.035 && micShouldBeOn();
+    const pe = level(C.peerAnalyser) > 0.03 && C.remoteState.mic !== false;
+    C.stageEl.querySelector('[data-tile="me"]').classList.toggle('speaking', me);
+    C.stageEl.querySelector('[data-tile="peer"]').classList.toggle('speaking', pe);
+    $('#voice-panel')?.classList.toggle('speaking', me || pe);
+  }, 120));
+  C.timers.push(setInterval(updateStats, 1000));
+}
+
+function toggleFs(elm) {
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  else elm?.requestFullscreen?.().catch(() => {});
+}
+
+async function updateStats() {
+  if (!C?.pc) return;
+  const tStage = C.stageEl.querySelector('.cs-timer');
+  if (C.startedAt) tStage.textContent = fmtDuration(Date.now() - C.startedAt);
+  try {
+    const all = await C.pc.getStats();
+    all.forEach(r => { if (r.type === 'candidate-pair' && r.nominated && r.state === 'succeeded' && r.currentRoundTripTime != null) C.stats.rtt = Math.round(r.currentRoundTripTime * 1000); });
+    const fmt = (r, prevKey, bytesKey) => {
+      const prev = C.stats[prevKey];
+      const kbps = prev ? ((r[bytesKey] - prev.b) * 8) / ((r.timestamp - prev.t) / 1000) / 1000 : 0;
+      C.stats[prevKey] = { b: r[bytesKey], t: r.timestamp };
+      return { w: r.frameWidth, h: r.frameHeight, fps: Math.round(r.framesPerSecond || 0), mbps: (kbps / 1000).toFixed(1), lim: r.qualityLimitationReason };
+    };
+    // z. B. "H.264 · GPU" – zeigt, ob die Grafikkarte kodiert/dekodiert
+    const codecInfo = (rep, r, hw) => {
+      const mime = rep.get(r.codecId)?.mimeType?.split('/')[1];
+      if (!mime) return '';
+      return ` · ${mime === 'H264' ? 'H.264' : mime}${hw ? ' GPU' : ''}`;
+    };
+    if (C.remoteState.screen) {
+      const rep = await C.tx[2].receiver.getStats();
+      rep.forEach(r => {
+        if (r.type === 'inbound-rtp' && r.kind === 'video') {
+          const s = fmt(r, 'inS', 'bytesReceived');
+          C.stageEl.querySelector('[data-tile="peer-screen"] .stream-stats').textContent = s.w ? `${s.w}×${s.h} · ${s.fps} FPS · ${s.mbps} Mbit/s${codecInfo(rep, r, r.powerEfficientDecoder)}` : 'Warte auf Bild…';
+        }
+      });
+    }
+    if (C.screen) {
+      const rep = await C.tx[2].sender.getStats();
+      rep.forEach(r => {
+        if (r.type === 'outbound-rtp' && r.kind === 'video') {
+          const s = fmt(r, 'outS', 'bytesSent');
+          const lim = { cpu: ' · ⚠ CPU am Limit', bandwidth: ' · ⚠ Internet am Limit' }[s.lim] || '';
+          C.stageEl.querySelector('[data-tile="my-screen"] .stream-stats').textContent = s.w ? `${s.w}×${s.h} · ${s.fps} FPS · ${s.mbps} Mbit/s${codecInfo(rep, r, r.powerEfficientEncoder)}${lim}` : 'Startet…';
+        }
+      });
+    }
+    const ping = $('#voice-panel .vp-ping');
+    if (ping && C.stats.rtt != null) { ping.textContent = `${C.stats.rtt} ms`; ping.className = `vp-ping ${C.stats.rtt < 80 ? 'good' : C.stats.rtt < 180 ? 'mid' : 'bad'}`; }
+  } catch {}
+}
+
+function statusText() {
+  if (!C) return '';
+  return {
+    ringing: `Klingelt bei ${peerName()}…`, connecting: 'Verbinde…',
+    connected: 'Verbunden', reconnecting: 'Verbindung wird wiederhergestellt…',
+  }[C.status] || '';
+}
+
+function renderStage() {
+  if (!C?.stageEl) return;
+  const s = C.stageEl;
+  const rs = C.remoteState;
+  s.dataset.status = C.status;
+  s.classList.toggle('no-stats', !settings.showStats);
+  s.querySelector('.cs-status').innerHTML = `<i class="dot ${C.status}"></i>${statusText()}`;
+  const me = s.querySelector('[data-tile="me"]');
+  me.classList.toggle('cam-on', !!C.cam);
+  me.classList.toggle('muted', !micShouldBeOn());
+  const pe = s.querySelector('[data-tile="peer"]');
+  pe.classList.toggle('cam-on', !!rs.cam);
+  pe.classList.toggle('muted', rs.mic === false);
+  pe.classList.toggle('waiting', C.status === 'ringing');
+  s.querySelector('[data-tile="peer-screen"]').hidden = !rs.screen;
+  s.querySelector('[data-tile="my-screen"]').hidden = !C.screen;
+  s.querySelector('.stage-main').classList.toggle('has-screen', !!(rs.screen || C.screen));
+  const ctrl = (c, ic, on, title) => { const b = s.querySelector(`[data-c="${c}"]`); b.innerHTML = icon(ic); b.classList.toggle('off', !on); b.title = title; };
+  ctrl('mic', callState.muted ? 'micOff' : 'mic', !callState.muted, callState.muted ? 'Stummschaltung aufheben' : 'Stummschalten');
+  ctrl('deaf', callState.deaf ? 'headphonesOff' : 'headphones', !callState.deaf, callState.deaf ? 'Ton an' : 'Taub schalten');
+  ctrl('cam', C.cam ? 'video' : 'videoOff', !!C.cam, C.cam ? 'Kamera aus' : 'Kamera an');
+  const sb = s.querySelector('[data-c="screen"]');
+  sb.innerHTML = icon('screen'); sb.classList.toggle('live', !!C.screen); sb.classList.remove('off');
+  sb.title = C.screen ? 'Stream beenden' : 'Bildschirm teilen';
+}
+
+export function attachStage() {
+  if (!C?.stageEl) return;
+  const slot = document.getElementById('call-slot');
+  if (slot && state.activeChat === C.peer) {
+    if (C.stageEl.parentElement !== slot) slot.appendChild(C.stageEl);
+    C.stageEl.querySelectorAll('video').forEach(v => v.srcObject && v.play().catch(() => {}));
+  }
+  renderStage();
+}
+export function detachStage() {
+  if (C?.stageEl?.isConnected) C.stageEl.remove();
+}
+
+export function renderVoicePanel() {
+  const box = document.getElementById('voice-panel');
+  if (!box) return;
+  if (!C && inVoice()) { renderVoiceRoomPanel(box); return; }
+  if (!C) { box.innerHTML = ''; box.className = ''; box.onclick = null; return; }
+  const ok = C.status === 'connected';
+  box.className = 'voice-panel';
+  box.innerHTML = `
+    <div class="vp-top">
+      <button class="vp-info" data-v="open">
+        <b class="vp-state ${ok ? 'ok' : 'wait'}">${icon(ok ? 'live' : 'phone')} ${ok ? 'Sprachverbindung' : statusText()}</b>
+        <small>mit ${esc(peerName())}${C.screen ? ' · 🔴 Du streamst' : ''}</small>
+      </button>
+      <span class="vp-ping"></span>
+      <button class="icon-btn sm hang" data-v="hangup" title="Auflegen">${icon('phone')}</button>
+    </div>
+    <div class="vp-btns">
+      <button class="vp-btn ${C.cam ? 'on' : ''}" data-v="cam">${icon(C.cam ? 'video' : 'videoOff')}<span>Kamera</span></button>
+      <button class="vp-btn ${C.screen ? 'on live' : ''}" data-v="screen">${icon('screen')}<span>${C.screen ? 'Stream aus' : 'Bildschirm'}</span></button>
+    </div>`;
+  box.onclick = e => {
+    const v = e.target.closest('[data-v]')?.dataset.v;
+    if (v === 'hangup') hangup();
+    if (v === 'cam') toggleCam();
+    if (v === 'screen') openStreamDialog();
+    if (v === 'open' && C) emit('openChat', C.peer);
+  };
+}

@@ -1,0 +1,704 @@
+// Sprachkanäle auf Servern – mehrere Leute gleichzeitig.
+// Jeder ist direkt mit jedem verbunden (WebRTC-Mesh). Die Realtime Database dient nur zum Verbinden
+// (wer ist im Kanal + Verbindungsaufbau) und räumt automatisch auf, wenn jemand die Verbindung verliert.
+import { rtdb, ref, onValue, set, remove, onDisconnect, push, rtdbUpdate, emulator } from './firebase.js';
+import { iceServers } from './firebase-config.js';
+import { state, emit, on, setCleanup } from './state.js';
+import { settings, onSetting } from './settings-store.js';
+import { callState, getMic, level, micShouldBeOn, setEncoding, preferH264, boostSdp, openStreamPicker, inCall, hangupIfAny, toggleMute, toggleDeaf } from './call.js';
+import { can, profileOf, nameIn, ensureProfile, openVoiceChannel } from './servers.js';
+import * as snd from './sounds.js';
+import { $, el, esc, icon, toast, avatarHTML, fmtDuration } from './ui.js';
+
+const me = () => state.user?.uid;
+const KINDS = ['audio', 'cam', 'screen', 'screenAudio'];
+let V = null;                 // aktuelle Sprachverbindung
+const parts = new Map();      // cid -> Map(uid -> Eintrag) für die Kanalliste
+if (emulator) window.__nyxVoice = { get v() { return V; } }; // nur im lokalen Testmodus
+
+export const voiceChannel = () => (V ? { sid: V.sid, cid: V.cid } : null);
+export const inVoice = () => !!V;
+const micOn = () => !!V && micShouldBeOn() && V.canSpeak;
+const nameOf = uid => (V ? nameIn(V.sid, uid) : profileOf(uid)?.displayName) || V?.parts.get(uid)?.name || '…';
+const userVol = uid => Number(localStorage.getItem(`nyx.uvol.${uid}`) ?? 100) / 100;
+
+// ================= Wer ist in welchem Sprachkanal (für die Kanalliste) =================
+export function watchVoiceChannels(sid) {
+  if (!rtdb) return () => {};
+  const subs = new Map();
+  const sync = () => {
+    const vcs = [...(state.channels.get(sid)?.values() || [])].filter(c => c.type === 'voice');
+    for (const c of vcs) if (!subs.has(c.id)) subs.set(c.id, onValue(ref(rtdb, `voice/${c.id}`), s => {
+      if (V?.cid === c.id) return; // eigener Kanal wird von der Verbindung selbst verwaltet
+      const map = new Map(Object.entries(s.val() || {}).filter(([, e]) => e?.sid === sid));
+      parts.set(c.id, map);
+      map.forEach((e, uid) => { if (!profileOf(uid)) ensureProfile(uid); });
+      emit('voice');
+    }, () => {}));
+    for (const [cid, u] of subs) if (!vcs.some(c => c.id === cid)) { u(); subs.delete(cid); parts.delete(cid); }
+  };
+  sync();
+  const off = on('channels', sync);
+  return () => { off(); subs.forEach(u => u()); subs.clear(); };
+}
+
+export function voiceUsersHTML(sid, cid) {
+  const map = (V?.cid === cid ? V.parts : parts.get(cid)) || new Map();
+  if (!map.size) return '';
+  return `<div class="vc-users" data-vc="${cid}">${[...map.entries()].sort((a, b) => (a[1].t || 0) - (b[1].t || 0)).map(([uid, e]) => {
+    const p = profileOf(uid) || { uid, displayName: e.name || '…' };
+    const speaking = V?.cid === cid && V.speaking.has(uid);
+    return `<button class="vc-user ${speaking ? 'speaking' : ''}" data-vuser="${uid}">${avatarHTML(p, 22)}
+      <span class="vc-name">${esc(nameIn(sid, uid) !== 'Unbekannt' ? nameIn(sid, uid) : (e.name || '…'))}</span>
+      <span class="vc-icons">${e.screen ? '<b class="live-pill">LIVE</b>' : ''}${e.cam ? icon('video') : ''}${e.deaf ? icon('headphonesOff') : e.mic === false ? icon('micOff') : ''}</span></button>`;
+  }).join('')}</div>`;
+}
+
+// ================= Beitreten & Verlassen =================
+export async function joinVoice(sid, cid) {
+  if (!rtdb) { toast('Sprachkanäle brauchen die Realtime Database („databaseURL“ in firebase-config.js).', 'error', 7000); return false; }
+  if (V?.cid === cid) return true;
+  const c = state.channels.get(sid)?.get(cid);
+  const cur = parts.get(cid);
+  if (c?.userLimit && cur && cur.size >= c.userLimit && !cur.has(me()) && !can(sid, 'manageChannels')) { toast(`„${c.name}“ ist voll (${c.userLimit} Personen).`, 'warn'); return false; }
+  if (inCall()) await hangupIfAny();
+  if (V) await leaveVoice(true);
+  let mic;
+  try { mic = await getMic(); }
+  catch (e) { toast(`Kein Zugriff aufs Mikrofon: ${e.message}`, 'error', 6000); return false; }
+  V = {
+    sid, cid, sess: Math.random().toString(36).slice(2, 10), mic,
+    peers: new Map(), parts: new Map(), speaking: new Set(),
+    cam: null, screen: null, screenQ: null, screenScale: 1, watching: null,
+    unsubs: [], timers: [], joinedAt: Date.now(), gotParts: false,
+    bitrate: (c?.bitrate || 96) * 1000, canSpeak: can(sid, 'speak'), canStream: can(sid, 'stream'),
+    myRef: ref(rtdb, `voice/${cid}/${me()}`), stats: {},
+  };
+  const v = V;
+  buildStage();
+  try {
+    await onDisconnect(v.myRef).remove();
+    await set(v.myRef, entry());
+  } catch (e) {
+    toast(`Beitreten fehlgeschlagen: ${e.message}`, 'error');
+    V = null; cleanupMedia(v); return false;
+  }
+  if (V !== v) return false;
+  v.unsubs.push(onValue(ref(rtdb, `voice/${cid}`), s => onParts(v, s.val() || {}), () => {}));
+  // Nach einem Verbindungsabbruch zur Datenbank: Eintrag wiederherstellen
+  v.unsubs.push(onValue(ref(rtdb, '.info/connected'), s => {
+    if (s.val() !== true || V !== v) return;
+    onDisconnect(v.myRef).remove().then(() => set(v.myRef, entry())).catch(() => {});
+  }));
+  v.unsubs.push(on('micstate', applyMic), on('audio', () => { applyMic(); applyOutput(); }), on('channels', () => {
+    if (V === v && state.activeServer === v.sid && !state.channels.get(v.sid)?.has(v.cid)) { toast('Der Sprachkanal wurde gelöscht.', 'info'); leaveVoice(); }
+  }));
+  v.timers.push(setInterval(speakingLoop, 120), setInterval(statsLoop, 1000));
+  applyMic();
+  snd.join();
+  emit('voice'); emit('call');
+  return true;
+}
+
+function entry() {
+  return {
+    sid: V.sid, sess: V.sess, name: state.me?.displayName || '', t: V.joinedAt,
+    mic: micOn(), deaf: callState.deaf, cam: !!V.cam, screen: !!V.screen,
+    q: V.screen ? `${V.screenQ.label} · ${V.screenQ.fps} FPS` : null, watch: V.watching || null,
+  };
+}
+let pushT = 0;
+function pushEntry() {
+  if (!V) return;
+  clearTimeout(pushT);
+  const v = V;
+  pushT = setTimeout(() => { if (V === v) rtdbUpdate(v.myRef, entry()).catch(() => {}); }, 60);
+}
+
+export async function leaveVoice(switching = false) {
+  if (!V) return;
+  const v = V;
+  V = null;
+  v.unsubs.forEach(u => { try { u(); } catch {} });
+  v.timers.forEach(t => clearInterval(t));
+  for (const p of [...v.peers.values()]) closePeer(v, p);
+  try { await onDisconnect(v.myRef).cancel(); await remove(v.myRef); } catch {}
+  cleanupMedia(v);
+  parts.get(v.cid)?.delete(me());
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  if (!switching) snd.leave();
+  emit('voice'); emit('call');
+  if (!switching && state.view === 'server' && state.activeChannel === v.cid) {
+    const main = $('#main');
+    if (main) renderNotConnected(main, v.sid, v.cid);
+  }
+}
+
+function cleanupMedia(v) {
+  v.mic?.raw.getTracks().forEach(t => t.stop());
+  v.mic?.ctx.close().catch(() => {});
+  v.cam?.getTracks().forEach(t => t.stop());
+  v.screen?.getTracks().forEach(t => t.stop());
+  v.stageEl?.remove();
+}
+
+// ================= Teilnehmer & Verbindungen =================
+function onParts(v, val) {
+  if (V !== v) return;
+  const prev = v.parts;
+  const next = new Map(Object.entries(val).filter(([, e]) => e && e.sid === v.sid && e.sess));
+  if (!next.has(me())) set(v.myRef, entry()).catch(() => {}); // z. B. nach kurzem Verbindungsabbruch
+  else if (next.get(me()).sess !== v.sess) { // im selben Kanal auf einem anderen Gerät beigetreten
+    toast('Du bist auf einem anderen Gerät beigetreten.', 'info'); leaveVoice(); return;
+  }
+  v.parts = next;
+  parts.set(v.cid, next);
+  const firstSnap = !v.gotParts;
+  v.gotParts = true;
+  for (const [uid, e] of next) {
+    if (uid === me()) continue;
+    if (!profileOf(uid)) ensureProfile(uid);
+    const p = v.peers.get(uid);
+    if (!p || p.remoteSess !== e.sess) {
+      if (p) closePeer(v, p);
+      if (!firstSnap && !prev.has(uid)) snd.join();
+      ensurePeer(v, uid, e.sess);
+    }
+    const pe = prev.get(uid);
+    if (!firstSnap && e.screen && !pe?.screen) { snd.streamStart(); toast(`${nameOf(uid)} streamt jetzt${e.q ? ` in ${e.q}` : ''} – klicke auf „Stream ansehen“`, 'info', 5000); }
+    if (pe?.screen && !e.screen) { if (v.watching === uid) stopWatching(); else snd.streamStop(); }
+  }
+  for (const p of [...v.peers.values()]) if (!next.has(p.uid)) { closePeer(v, p); snd.leave(); }
+  if (v.watching && !next.get(v.watching)?.screen) stopWatching();
+  updateScreenSenders();
+  applyOutput();
+  renderStage();
+  emit('voice');
+}
+
+function ensurePeer(v, uid, remoteSess) {
+  const p = {
+    uid, remoteSess, pc: null, tx: [], n: 0, remote: {}, candSeen: new Set(), candQ: [], outQ: [], sent: false,
+    state: 'new', sendingScreen: false, analyser: null, stats: {},
+    audioEl: Object.assign(document.createElement('audio'), { autoplay: true }),
+    screenAudioEl: Object.assign(document.createElement('audio'), { autoplay: true }),
+  };
+  document.body.append(p.audioEl, p.screenAudioEl);
+  v.peers.set(uid, p);
+  p.unsub = onValue(ref(rtdb, `rtc/${me()}/${uid}`), s => onSignal(v, p, s.val()), () => {});
+  onDisconnect(ref(rtdb, `rtc/${uid}/${me()}`)).remove().catch(() => {});
+  if (me() < uid) makeOffer(v, p); // der mit der "kleineren" ID ruft an, der andere nimmt an
+}
+
+function closePeer(v, p) {
+  p.unsub?.();
+  clearTimeout(p.failT);
+  try { p.pc?.close(); } catch {}
+  p.audioEl.remove(); p.screenAudioEl.remove();
+  v.peers.delete(p.uid);
+  remove(ref(rtdb, `rtc/${p.uid}/${me()}`)).catch(() => {});
+  remove(ref(rtdb, `rtc/${me()}/${p.uid}`)).catch(() => {});
+  onDisconnect(ref(rtdb, `rtc/${p.uid}/${me()}`)).cancel().catch(() => {});
+}
+
+function newPC(v, p) {
+  try { p.pc?.close(); } catch {}
+  const pc = new RTCPeerConnection({ iceServers, bundlePolicy: 'max-bundle' });
+  Object.assign(p, { pc, remote: {}, candSeen: new Set(), candQ: [], outQ: [], sent: false, state: 'connecting', sendingScreen: false, analyser: null });
+  pc.onicecandidate = e => { if (e.candidate && p.pc === pc) sendCand(p, JSON.parse(JSON.stringify(e.candidate.toJSON()))); };
+  pc.ontrack = e => onTrack(v, p, pc, e);
+  pc.onconnectionstatechange = () => onConn(v, p, pc);
+  return pc;
+}
+
+function sendCand(p, c) {
+  if (!p.sent) { p.outQ.push(c); return; }
+  push(ref(rtdb, `rtc/${p.uid}/${me()}/c`), { ...c, n: p.n }).catch(() => {});
+}
+function flushOut(p) { const q = p.outQ; p.outQ = []; q.forEach(c => sendCand(p, c)); }
+async function flushRemote(p) {
+  const q = p.candQ; p.candQ = [];
+  for (const c of q) await p.pc.addIceCandidate(c).catch(() => {});
+}
+
+async function makeOffer(v, p) {
+  p.n++;
+  const pc = newPC(v, p);
+  p.tx = [0, 1, 2, 3].map(i => pc.addTransceiver(i === 0 || i === 3 ? 'audio' : 'video', { direction: 'sendrecv' }));
+  preferH264(p.tx[2]);
+  try {
+    await attachTracks(p);
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    if (p.pc !== pc || V !== v) return;
+    await set(ref(rtdb, `rtc/${p.uid}/${me()}`), { sess: v.sess, to: p.remoteSess, n: p.n, sdp: { type: offer.type, sdp: offer.sdp } });
+    p.sent = true; flushOut(p);
+  } catch (e) { console.warn('voice offer', e); }
+}
+
+async function onSignal(v, p, val) {
+  if (V !== v || !val || val.to !== v.sess || val.sess !== p.remoteSess) return;
+  const sdp = val.sdp;
+  if (sdp?.type === 'offer' && me() > p.uid && (val.n !== p.n || !p.pc)) {
+    p.n = val.n;
+    const pc = newPC(v, p);
+    try {
+      await pc.setRemoteDescription(boostSdp(sdp));
+      p.tx = pc.getTransceivers();
+      p.tx.forEach(t => { t.direction = 'sendrecv'; });
+      preferH264(p.tx[2]);
+      await attachTracks(p);
+      const ans = await pc.createAnswer();
+      await pc.setLocalDescription(ans);
+      if (p.pc !== pc || V !== v) return;
+      await set(ref(rtdb, `rtc/${p.uid}/${me()}`), { sess: v.sess, to: p.remoteSess, n: p.n, sdp: { type: ans.type, sdp: ans.sdp } });
+      p.sent = true; flushOut(p);
+      await flushRemote(p);
+    } catch (e) { console.warn('voice answer', e); }
+  } else if (sdp?.type === 'answer' && me() < p.uid && val.n === p.n && p.pc?.signalingState === 'have-local-offer') {
+    try { await p.pc.setRemoteDescription(boostSdp(sdp)); await flushRemote(p); }
+    catch (e) { console.warn('voice set answer', e); }
+  }
+  if (val.c && val.n === p.n && p.pc) {
+    for (const [k, c] of Object.entries(val.c)) {
+      if (p.candSeen.has(k) || c.n !== p.n) continue;
+      p.candSeen.add(k);
+      const { n, ...cand } = c;
+      if (p.pc.remoteDescription) p.pc.addIceCandidate(cand).catch(() => {});
+      else p.candQ.push(cand);
+    }
+  }
+}
+
+function onConn(v, p, pc) {
+  if (p.pc !== pc || V !== v) return;
+  const s = pc.connectionState;
+  p.state = s;
+  clearTimeout(p.failT);
+  if (s === 'connected') applyEncodings(p);
+  if ((s === 'failed' || s === 'disconnected') && me() < p.uid) {
+    // Neu verbinden (z. B. WLAN gewechselt)
+    p.failT = setTimeout(() => { if (V === v && p.pc === pc && pc.connectionState !== 'connected') makeOffer(v, p); }, s === 'failed' ? 400 : 5000);
+  }
+  if (s === 'failed' && me() > p.uid) p.failT = setTimeout(() => { if (V === v && p.pc === pc && pc.connectionState === 'failed') toast(`Keine Verbindung zu ${nameOf(p.uid)} – evtl. wird ein TURN-Server gebraucht (README).`, 'warn', 7000); }, 15000);
+  renderStage(); emit('call');
+}
+
+function onTrack(v, p, pc, e) {
+  const kind = KINDS[pc.getTransceivers().indexOf(e.transceiver)];
+  if (!kind) return;
+  const ms = new MediaStream([e.track]);
+  p.remote[kind] = ms;
+  if (kind === 'audio') {
+    p.audioEl.srcObject = ms;
+    try { const src = v.mic.ctx.createMediaStreamSource(ms); p.analyser = v.mic.ctx.createAnalyser(); p.analyser.fftSize = 512; src.connect(p.analyser); } catch {}
+  }
+  if (kind === 'screenAudio') p.screenAudioEl.srcObject = ms;
+  applyOutput();
+  renderStage();
+}
+
+async function attachTracks(p) {
+  if (!V || p.tx.length < 4) return;
+  const watching = V.parts.get(p.uid)?.watch === me();
+  const sendScreen = !!(V.screen && watching);
+  await p.tx[0].sender.replaceTrack(V.mic.track);
+  await p.tx[1].sender.replaceTrack(V.cam?.getVideoTracks()[0] || null);
+  await p.tx[2].sender.replaceTrack(sendScreen ? V.screen.getVideoTracks()[0] : null);
+  await p.tx[3].sender.replaceTrack(sendScreen ? V.screen.getAudioTracks()[0] || null : null);
+  p.sendingScreen = sendScreen;
+}
+
+function applyEncodings(p) {
+  if (!V || p.tx.length < 4) return;
+  setEncoding(p.tx[0].sender, V.bitrate, undefined);
+  if (V.cam) setEncoding(p.tx[1].sender, 1_500_000, 30, 'balanced', 1, 'low');
+  if (p.sendingScreen) setEncoding(p.tx[2].sender, V.screenQ.br, V.screenQ.fps, V.screenQ.fps >= 60 ? 'maintain-framerate' : 'maintain-resolution', V.screenScale);
+}
+
+// Bildschirm nur an die senden, die auf "Stream ansehen" geklickt haben (spart Upload – wie bei Discord)
+function updateScreenSenders() {
+  if (!V) return;
+  for (const p of V.peers.values()) {
+    if (p.tx.length < 4 || !p.pc) continue;
+    const want = !!(V.screen && V.parts.get(p.uid)?.watch === me());
+    if (want === p.sendingScreen) continue;
+    p.sendingScreen = want;
+    p.tx[2].sender.replaceTrack(want ? V.screen.getVideoTracks()[0] : null).then(() => { if (want) applyEncodings(p); }).catch(() => {});
+    p.tx[3].sender.replaceTrack(want ? V.screen.getAudioTracks()[0] || null : null).catch(() => {});
+  }
+}
+
+// ================= Mikrofon, Ton, Kamera, Bildschirm =================
+function applyMic() {
+  if (!V) return;
+  V.mic.track.enabled = micOn();
+  pushEntry();
+  renderStage();
+}
+
+function applyOutput() {
+  if (!V) return;
+  const vol = settings.outputVolume / 100;
+  for (const p of V.peers.values()) {
+    for (const [a, k] of [[p.audioEl, 'user'], [p.screenAudioEl, 'stream']]) {
+      a.muted = callState.deaf || (k === 'stream' && V.watching !== p.uid);
+      a.volume = Math.min(1, vol * (k === 'user' ? userVol(p.uid) : (V.streamVol ?? 1)));
+      if (a.setSinkId) a.setSinkId(settings.outputDevice === 'default' ? '' : settings.outputDevice).catch(() => {});
+    }
+  }
+}
+
+onSetting(async k => {
+  if (!V) return;
+  if (k === 'inputVolume') V.mic.gain.gain.value = settings.inputVolume / 100;
+  if (['outputDevice', 'outputVolume'].includes(k)) applyOutput();
+  if (k === 'pushToTalk') applyMic();
+  if (['inputDevice', 'noiseSuppression', 'echoCancellation', 'autoGain'].includes(k)) {
+    try {
+      const m = await getMic();
+      const old = V.mic; V.mic = m;
+      for (const p of V.peers.values()) if (p.tx[0]) await p.tx[0].sender.replaceTrack(m.track);
+      applyMic();
+      old.raw.getTracks().forEach(t => t.stop()); old.ctx.close().catch(() => {});
+    } catch (e) { toast(`Mikrofon wechseln fehlgeschlagen: ${e.message}`, 'error'); }
+  }
+});
+
+export async function toggleVoiceCam() {
+  if (!V) return;
+  if (!V.canStream) return toast('Du darfst auf diesem Server keine Kamera teilen.', 'warn');
+  try {
+    if (!V.cam) {
+      const video = { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } };
+      if (settings.videoDevice !== 'default') video.deviceId = { exact: settings.videoDevice };
+      const s = await navigator.mediaDevices.getUserMedia({ video });
+      if (!V) { s.getTracks().forEach(t => t.stop()); return; }
+      V.cam = s;
+    } else {
+      V.cam.getTracks().forEach(t => t.stop());
+      V.cam = null;
+    }
+    for (const p of V.peers.values()) if (p.tx[1]) { await p.tx[1].sender.replaceTrack(V.cam?.getVideoTracks()[0] || null); applyEncodings(p); }
+  } catch (e) { toast(`Kamera: ${e.message}`, 'error'); }
+  pushEntry(); renderStage(); emit('call');
+}
+
+export function toggleVoiceScreen() {
+  if (!V) return;
+  if (V.screen) { stopVoiceScreen(); return; }
+  if (!V.canStream) return toast('Du darfst auf diesem Server nicht streamen.', 'warn');
+  openStreamPicker((stream, q) => startVoiceScreen(stream, q));
+}
+
+function startVoiceScreen(stream, q) {
+  if (!V) { stream.getTracks().forEach(t => t.stop()); return; }
+  V.screen?.getTracks().forEach(t => t.stop());
+  const vt = stream.getVideoTracks()[0];
+  vt.contentHint = q.fps >= 60 ? 'motion' : 'detail';
+  vt.onended = () => stopVoiceScreen();
+  const st = vt.getSettings();
+  V.screen = stream; V.screenQ = q;
+  V.screenScale = st.width && st.height ? Math.max(1, st.width / q.w, st.height / q.h) : 1;
+  for (const p of V.peers.values()) p.sendingScreen = false; // neu zuweisen
+  updateScreenSenders();
+  snd.streamStart();
+  pushEntry(); renderStage(); emit('call'); emit('voice');
+}
+
+export function stopVoiceScreen() {
+  if (!V?.screen) return;
+  const s = V.screen;
+  V.screen = null;
+  s.getTracks().forEach(t => t.stop());
+  for (const p of V.peers.values()) {
+    if (!p.sendingScreen) continue;
+    p.sendingScreen = false;
+    p.tx[2]?.sender.replaceTrack(null).catch(() => {});
+    p.tx[3]?.sender.replaceTrack(null).catch(() => {});
+  }
+  snd.streamStop();
+  pushEntry(); renderStage(); emit('call'); emit('voice');
+}
+
+function watchStream(uid) {
+  if (!V) return;
+  V.watching = uid;
+  pushEntry(); applyOutput(); renderStage();
+}
+function stopWatching() {
+  if (!V) return;
+  if (V.watching) snd.streamStop();
+  V.watching = null;
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  pushEntry(); applyOutput(); renderStage();
+}
+
+// ================= Anzeige: Sprachraum =================
+function buildStage() {
+  V.stageEl = el(`<div class="voice-room">
+    <header class="main-head">
+      <button class="icon-btn mobile-only" data-vr="menu">${icon('menu')}</button>
+      <div class="mh-title">${icon('speaker')}<span class="vr-name"></span></div>
+      <span class="vr-status"></span>
+      <div class="mh-spacer"></div>
+      <button class="icon-btn" data-vr="invite" title="Leute einladen">${icon('userPlus')}</button>
+      <button class="icon-btn" data-vr="fs" title="Vollbild">${icon('maximize')}</button>
+    </header>
+    <div class="vr-body">
+      <div class="vr-focus" hidden></div>
+      <div class="vr-grid"></div>
+    </div>
+    <div class="stage-controls">
+      <button class="ctrl" data-vr="mic"></button>
+      <button class="ctrl" data-vr="deaf"></button>
+      <button class="ctrl" data-vr="cam"></button>
+      <button class="ctrl" data-vr="screen"></button>
+      <button class="ctrl hang" data-vr="leave" title="Verbindung trennen">${icon('phone')}</button>
+    </div>
+  </div>`);
+  V.tiles = new Map();
+  V.stageEl.addEventListener('click', async e => {
+    const a = e.target.closest('[data-vr]')?.dataset.vr;
+    if (a === 'mic') toggleMute();
+    if (a === 'deaf') toggleDeaf();
+    if (a === 'cam') toggleVoiceCam();
+    if (a === 'screen') toggleVoiceScreen();
+    if (a === 'leave') leaveVoice();
+    if (a === 'menu') $('.app-shell')?.classList.toggle('show-sidebar');
+    if (a === 'invite' && V) (await import('./servers.js')).openInviteDialog(V.sid);
+    if (a === 'fs') toggleFs(V.stageEl);
+    const w = e.target.closest('[data-watch]')?.dataset.watch;
+    if (w) watchStream(w);
+    if (e.target.closest('[data-unwatch]')) stopWatching();
+    if (e.target.closest('[data-tfs]')) toggleFs(e.target.closest('.tile'));
+    const av = e.target.closest('[data-prof]')?.dataset.prof;
+    if (av && V) (await import('./servers.js')).openMemberProfile(V.sid, av);
+  });
+  V.stageEl.addEventListener('dblclick', e => { const t = e.target.closest('.screen-tile'); if (t) toggleFs(t); });
+  V.stageEl.addEventListener('input', e => {
+    const u = e.target.dataset.uvol;
+    if (u) { localStorage.setItem(`nyx.uvol.${u}`, e.target.value); applyOutput(); }
+    if (e.target.dataset.svol !== undefined && V) { V.streamVol = e.target.value / 100; applyOutput(); }
+  });
+}
+
+function toggleFs(elm) {
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  else elm?.requestFullscreen?.().catch(() => {});
+}
+
+function tile(key, html, parent) {
+  let t = V.tiles.get(key);
+  if (!t) { t = el(html); V.tiles.set(key, t); }
+  if (t.parentElement !== parent) parent.append(t);
+  return t;
+}
+function setVideo(video, stream) {
+  if (video.srcObject !== stream) { video.srcObject = stream || null; if (stream) video.play().catch(() => {}); }
+}
+
+function renderStage() {
+  if (!V?.stageEl) return;
+  const s = V.stageEl;
+  const c = state.channels.get(V.sid)?.get(V.cid);
+  s.querySelector('.vr-name').textContent = c?.name || 'Sprachkanal';
+  const n = V.parts.size || 1;
+  const waiting = [...V.peers.values()].some(p => p.state !== 'connected');
+  s.querySelector('.vr-status').innerHTML = `<i class="dot ${waiting ? 'connecting' : 'connected'}"></i>${waiting ? 'Verbinde…' : 'Verbunden'} · ${n} ${n === 1 ? 'Person' : 'Personen'}`;
+  const grid = s.querySelector('.vr-grid');
+  const focus = s.querySelector('.vr-focus');
+  const keep = new Set();
+  const ordered = [...V.parts.entries()].sort((a, b) => (a[1].t || 0) - (b[1].t || 0));
+  if (!V.parts.has(me())) ordered.unshift([me(), entry()]);
+
+  // Zuschauen: großer Stream oben
+  focus.hidden = !V.watching;
+  s.querySelector('.vr-body').classList.toggle('has-focus', !!V.watching);
+  if (V.watching) {
+    const uid = V.watching;
+    const k = `w:${uid}`; keep.add(k);
+    const t = tile(k, `<div class="tile screen-tile" data-k="${k}">
+      <video autoplay playsinline></video>
+      <div class="tile-badge live">${icon('live')} LIVE</div><div class="stream-stats"></div>
+      <div class="tile-name">${icon('screen')}<span></span></div>
+      <div class="tile-tools"><label class="vol" title="Stream-Lautstärke">${icon('volume')}<input type="range" min="0" max="100" value="${Math.round((V.streamVol ?? 1) * 100)}" data-svol></label>
+        <button class="icon-btn sm" data-tfs title="Vollbild">${icon('maximize')}</button>
+        <button class="btn ghost sm" data-unwatch>${icon('x')} Stream verlassen</button></div>
+    </div>`, focus);
+    t.querySelector('.tile-name span').textContent = `${nameOf(uid)}s Bildschirm`;
+    setVideo(t.querySelector('video'), V.peers.get(uid)?.remote.screen);
+  }
+
+  for (const [uid, e] of ordered) {
+    const isMe = uid === me();
+    const p = profileOf(uid) || { uid, displayName: e.name };
+    const k = `u:${uid}`; keep.add(k);
+    const t = tile(k, `<div class="tile user-tile" data-k="${k}" data-vuser-tile="${uid}">
+      <video autoplay playsinline muted ${isMe ? 'class="mirror"' : ''}></video>
+      <div class="tile-av" data-prof="${uid}"></div>
+      <div class="tile-name"><span></span><i class="mic-off">${icon('micOff')}</i><i class="deaf-ic">${icon('headphonesOff')}</i></div>
+      ${isMe ? '' : `<div class="tile-tools"><label class="vol" title="Lautstärke von ${esc(p.displayName)}">${icon('volume')}<input type="range" min="0" max="100" value="${Math.round(userVol(uid) * 100)}" data-uvol="${uid}"></label></div>`}
+    </div>`, grid);
+    const av = t.querySelector('.tile-av');
+    const avKey = `${p.avatarUrl || ''}|${p.displayName || ''}`;
+    if (av.dataset.key !== avKey) { av.innerHTML = avatarHTML(p, 84); av.dataset.key = avKey; }
+    t.querySelector('.tile-name span').textContent = nameOf(uid) + (isMe ? ' (du)' : '');
+    const camOn = isMe ? !!V.cam : !!e.cam;
+    t.classList.toggle('cam-on', camOn);
+    t.classList.toggle('muted', isMe ? !micOn() : e.mic === false);
+    t.classList.toggle('deaf', isMe ? callState.deaf : !!e.deaf);
+    t.classList.toggle('waiting', !isMe && V.peers.get(uid)?.state !== 'connected');
+    setVideo(t.querySelector('video'), camOn ? (isMe ? V.cam : V.peers.get(uid)?.remote.cam) : null);
+
+    // Streams: eigene Vorschau bzw. "Stream ansehen"-Karte
+    if (isMe && V.screen) {
+      const sk = 'm:me'; keep.add(sk);
+      const st = tile(sk, `<div class="tile screen-tile mine" data-k="${sk}">
+        <video autoplay playsinline muted></video>
+        <div class="tile-badge live">${icon('live')} LIVE</div><div class="stream-stats"></div>
+        <div class="tile-name">${icon('screen')}<span>Dein Stream</span></div>
+        <div class="tile-tools"><button class="icon-btn sm" data-tfs title="Vollbild">${icon('maximize')}</button></div>
+      </div>`, grid);
+      setVideo(st.querySelector('video'), V.screen);
+    } else if (!isMe && e.screen && V.watching !== uid) {
+      const sk = `s:${uid}`; keep.add(sk);
+      const st = tile(sk, `<div class="tile stream-card" data-k="${sk}">
+        <div class="sc-av"></div>
+        <div class="tile-badge live">${icon('live')} LIVE</div>
+        <p class="sc-txt"></p>
+        <button class="btn primary shine" data-watch="${uid}">${icon('eye')} Stream ansehen</button>
+      </div>`, grid);
+      st.querySelector('.sc-av').innerHTML = avatarHTML(p, 64);
+      st.querySelector('.sc-txt').innerHTML = `<b>${esc(nameOf(uid))}</b> streamt${e.q ? ` · ${esc(e.q)}` : ''}`;
+    }
+  }
+  for (const [k, t] of V.tiles) if (!keep.has(k)) { t.remove(); V.tiles.delete(k); }
+  grid.dataset.count = String(grid.children.length);
+
+  // Steuerleiste
+  const ctrl = (c2, ic, on, title, extra = '') => { const b = s.querySelector(`[data-vr="${c2}"]`); b.innerHTML = icon(ic); b.className = `ctrl ${on ? '' : 'off'} ${extra}`; b.title = title; };
+  ctrl('mic', callState.muted || !V.canSpeak ? 'micOff' : 'mic', !callState.muted && V.canSpeak, !V.canSpeak ? 'Du darfst hier nicht sprechen' : callState.muted ? 'Stummschaltung aufheben' : 'Stummschalten');
+  ctrl('deaf', callState.deaf ? 'headphonesOff' : 'headphones', !callState.deaf, callState.deaf ? 'Ton an' : 'Taub schalten');
+  ctrl('cam', V.cam ? 'video' : 'videoOff', !!V.cam, V.cam ? 'Kamera aus' : 'Kamera an');
+  ctrl('screen', 'screen', true, V.screen ? 'Stream beenden' : 'Bildschirm teilen', V.screen ? 'live' : '');
+  s.classList.toggle('no-stats', !settings.showStats);
+}
+
+function renderNotConnected(main, sid, cid) {
+  const c = state.channels.get(sid)?.get(cid);
+  const list = parts.get(cid) || new Map();
+  main.innerHTML = `<header class="main-head"><button class="icon-btn mobile-only" data-act="menu">${icon('menu')}</button><div class="mh-title">${icon('speaker')}<span>${esc(c?.name || 'Sprachkanal')}</span></div></header>
+    <div class="empty-state voice-empty">
+      <div class="ve-ic">${icon('speaker')}</div>
+      <h3>${esc(c?.name || 'Sprachkanal')}</h3>
+      <p class="muted">${list.size ? `${list.size} ${list.size === 1 ? 'Person ist' : 'Personen sind'} gerade hier.` : 'Gerade ist niemand hier.'}</p>
+      <button class="btn primary shine big" data-join>${icon('phone')} Beitreten</button>
+    </div>`;
+  main.querySelector('[data-join]').onclick = () => openVoiceChannel(sid, cid);
+  main.querySelector('[data-act="menu"]').onclick = () => $('.app-shell')?.classList.toggle('show-sidebar');
+}
+
+export function showVoiceRoom(main) {
+  if (!V) return;
+  main.innerHTML = '';
+  main.append(V.stageEl);
+  V.stageEl.querySelectorAll('video').forEach(v => v.srcObject && v.play().catch(() => {}));
+  renderStage();
+  const v = V;
+  setCleanup(() => { if (v.stageEl?.isConnected) v.stageEl.remove(); });
+}
+
+// Sprech-Anzeige (grüner Rand) in Kacheln & Kanalliste
+function speakingLoop() {
+  if (!V) return;
+  const now = new Set();
+  if (micOn() && level(V.mic.analyser) > 0.035) now.add(me());
+  for (const p of V.peers.values()) if (p.analyser && V.parts.get(p.uid)?.mic !== false && !callState.deaf && level(p.analyser) > 0.03) now.add(p.uid);
+  const changed = now.size !== V.speaking.size || [...now].some(u => !V.speaking.has(u));
+  V.speaking = now;
+  if (!changed) return;
+  document.querySelectorAll(`.vc-users[data-vc="${V.cid}"] [data-vuser]`).forEach(b => b.classList.toggle('speaking', now.has(b.dataset.vuser)));
+  V.stageEl.querySelectorAll('[data-vuser-tile]').forEach(t => t.classList.toggle('speaking', now.has(t.dataset.vuserTile)));
+  $('#voice-panel')?.classList.toggle('speaking', now.size > 0);
+}
+
+async function statsLoop() {
+  if (!V) return;
+  const v = V;
+  const rtts = [];
+  const fmt = (r, key, bytesKey, store) => {
+    const prev = store[key];
+    const kbps = prev ? ((r[bytesKey] - prev.b) * 8) / ((r.timestamp - prev.t) / 1000) / 1000 : 0;
+    store[key] = { b: r[bytesKey], t: r.timestamp };
+    return { w: r.frameWidth, h: r.frameHeight, fps: Math.round(r.framesPerSecond || 0), mbps: (kbps / 1000).toFixed(1), lim: r.qualityLimitationReason };
+  };
+  const codec = (rep, r, hw) => { const m = rep.get(r.codecId)?.mimeType?.split('/')[1]; return m ? ` · ${m === 'H264' ? 'H.264' : m}${hw ? ' GPU' : ''}` : ''; };
+  try {
+    for (const p of v.peers.values()) {
+      if (!p.pc || p.state !== 'connected') continue;
+      (await p.pc.getStats()).forEach(r => { if (r.type === 'candidate-pair' && r.nominated && r.state === 'succeeded' && r.currentRoundTripTime != null) rtts.push(r.currentRoundTripTime * 1000); });
+      if (v.watching === p.uid) {
+        const rep = await p.tx[2].receiver.getStats();
+        rep.forEach(r => {
+          if (r.type !== 'inbound-rtp' || r.kind !== 'video') return;
+          const s = fmt(r, 'in', 'bytesReceived', p.stats);
+          const box = v.tiles.get(`w:${p.uid}`)?.querySelector('.stream-stats');
+          if (box) box.textContent = s.w ? `${s.w}×${s.h} · ${s.fps} FPS · ${s.mbps} Mbit/s${codec(rep, r, r.powerEfficientDecoder)}` : 'Warte auf Bild…';
+        });
+      }
+    }
+    if (v.screen) {
+      const p = [...v.peers.values()].find(x => x.sendingScreen);
+      const box = v.tiles.get('m:me')?.querySelector('.stream-stats');
+      const viewers = [...v.parts.values()].filter(e => e.watch === me()).length;
+      if (p && box) {
+        const rep = await p.tx[2].sender.getStats();
+        rep.forEach(r => {
+          if (r.type !== 'outbound-rtp' || r.kind !== 'video') return;
+          const s = fmt(r, 'out', 'bytesSent', p.stats);
+          const lim = { cpu: ' · ⚠ CPU am Limit', bandwidth: ' · ⚠ Internet am Limit' }[s.lim] || '';
+          box.textContent = `${viewers} ${viewers === 1 ? 'Zuschauer' : 'Zuschauer'} · ${s.w ? `${s.w}×${s.h} · ${s.fps} FPS · ${s.mbps} Mbit/s${codec(rep, r, r.powerEfficientEncoder)}${lim}` : 'Startet…'}`;
+        });
+      } else if (box) box.textContent = 'Noch niemand schaut zu';
+    }
+  } catch {}
+  const ping = $('#voice-panel .vp-ping');
+  if (ping) {
+    if (rtts.length) { const ms = Math.round(rtts.reduce((a, b) => a + b, 0) / rtts.length); ping.textContent = `${ms} ms`; ping.className = `vp-ping ${ms < 80 ? 'good' : ms < 180 ? 'mid' : 'bad'}`; }
+    else ping.textContent = '';
+  }
+  const timer = $('#voice-panel .vp-time');
+  if (timer) timer.textContent = fmtDuration(Date.now() - v.joinedAt);
+}
+
+// Kasten unten in der Seitenleiste ("Sprachverbindung")
+export function renderVoiceRoomPanel(box) {
+  if (!V) return;
+  const c = state.channels.get(V.sid)?.get(V.cid);
+  const s = state.servers.get(V.sid);
+  const waiting = [...V.peers.values()].some(p => p.state !== 'connected');
+  box.className = 'voice-panel';
+  box.innerHTML = `
+    <div class="vp-top">
+      <button class="vp-info" data-v="open">
+        <b class="vp-state ${waiting ? 'wait' : 'ok'}">${icon(waiting ? 'phone' : 'live')} ${waiting ? 'Verbinde…' : 'Verbunden'} <small class="vp-time"></small></b>
+        <small>${esc(c?.name || 'Sprachkanal')} / ${esc(s?.name || '')}${V.screen ? ' · 🔴 Du streamst' : ''}</small>
+      </button>
+      <span class="vp-ping"></span>
+      <button class="icon-btn sm hang" data-v="leave" title="Verbindung trennen">${icon('phone')}</button>
+    </div>
+    <div class="vp-btns">
+      <button class="vp-btn ${V.cam ? 'on' : ''}" data-v="cam">${icon(V.cam ? 'video' : 'videoOff')}<span>Kamera</span></button>
+      <button class="vp-btn ${V.screen ? 'on live' : ''}" data-v="screen">${icon('screen')}<span>${V.screen ? 'Stream aus' : 'Bildschirm'}</span></button>
+    </div>`;
+  box.onclick = e => {
+    const a = e.target.closest('[data-v]')?.dataset.v;
+    if (a === 'leave') leaveVoice();
+    if (a === 'cam') toggleVoiceCam();
+    if (a === 'screen') toggleVoiceScreen();
+    if (a === 'open' && V) openVoiceChannel(V.sid, V.cid);
+  };
+}
+
+addEventListener('beforeunload', () => { if (V) remove(V.myRef).catch(() => {}); });

@@ -1,0 +1,316 @@
+// Nyx – Electron Hauptprozess (Fenster, Tray, Bildschirm-Auswahl, Hotkeys, Updates)
+const {
+  app, BrowserWindow, ipcMain, protocol, net, session, desktopCapturer, screen,
+  Tray, Menu, nativeImage, shell, globalShortcut, Notification,
+} = require('electron');
+const path = require('path');
+const { pathToFileURL } = require('url');
+
+const APP_DIR = path.join(__dirname, '..', 'app');
+const ICON = path.join(APP_DIR, 'assets', process.platform === 'win32' ? 'icon.ico' : 'icon.png');
+const TRAY_ICON = path.join(APP_DIR, 'assets', 'tray.png');
+
+let win = null;
+let tray = null;
+let quitting = false;
+let pendingSource = null; // vom Nutzer im eigenen Auswähler gewählte Quelle
+
+// ---------- Einladungslinks nyx://invite/CODE (z. B. von der Website) ----------
+let pendingLink = null;
+function parseDeepLink(argv) {
+  const url = (argv || []).find(a => typeof a === 'string' && /^nyx:\/\/invite\//i.test(a));
+  const code = url?.match(/^nyx:\/\/invite\/([A-Za-z0-9]{4,16})/i)?.[1];
+  return code ? { type: 'invite', code } : null;
+}
+function deliverLink(link) {
+  if (!link) return;
+  if (win && !win.webContents.isLoading()) win.webContents.send('deeplink', link);
+  else pendingLink = link;
+}
+
+// ---------- Nur eine Instanz ----------
+if (!app.requestSingleInstanceLock()) { app.quit(); process.exit(0); }
+app.on('second-instance', (e, argv) => { showWindow(); deliverLink(parseDeepLink(argv)); });
+pendingLink = parseDeepLink(process.argv);
+if (app.isPackaged) app.setAsDefaultProtocolClient('nyx');
+
+app.setAppUserModelId('app.nyx.desktop');
+// Für flüssiges Streaming: kein Drosseln, wenn das Fenster im Hintergrund ist
+app.commandLine.appendSwitch('disable-renderer-backgrounding');
+app.commandLine.appendSwitch('disable-background-timer-throttling');
+
+// Eigenes Protokoll nyx:// – lädt die App-Dateien wie eine echte Webseite (für Module, IndexedDB usw.)
+protocol.registerSchemesAsPrivileged([{
+  scheme: 'nyx',
+  privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true, codeCache: true },
+}]);
+
+function registerProtocol() {
+  protocol.handle('nyx', req => {
+    const { pathname } = new URL(req.url);
+    let rel = decodeURIComponent(pathname);
+    if (rel === '/' || rel === '') rel = '/index.html';
+    const file = path.normalize(path.join(APP_DIR, rel));
+    if (!file.startsWith(APP_DIR)) return new Response('Forbidden', { status: 403 });
+    return net.fetch(pathToFileURL(file).toString());
+  });
+}
+
+// ---------- Fenster ----------
+function createWindow() {
+  win = new BrowserWindow({
+    width: 1320, height: 840, minWidth: 940, minHeight: 600,
+    frame: false,
+    backgroundColor: '#09080d',
+    show: false,
+    icon: ICON,
+    title: 'Nyx',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      backgroundThrottling: false, // Anrufe & Streams laufen weiter, wenn minimiert
+      spellcheck: true,
+    },
+  });
+
+  win.loadURL('nyx://app/index.html' + (process.env.NYX_EMULATOR ? '?emulator' : ''));
+  win.once('ready-to-show', () => win.show());
+
+  win.on('maximize', () => win.webContents.send('win:maximized', true));
+  win.on('unmaximize', () => win.webContents.send('win:maximized', false));
+  win.on('focus', () => win.flashFrame(false));
+
+  // Schließen = in den Tray minimieren (wie Discord)
+  win.on('close', e => {
+    if (!quitting) { e.preventDefault(); win.hide(); }
+  });
+
+  // Links im Standard-Browser öffnen
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url)) shell.openExternal(url);
+    return { action: 'deny' };
+  });
+  win.webContents.on('will-navigate', (e, url) => {
+    if (url.startsWith('nyx://app/')) return;
+    e.preventDefault();
+    const link = parseDeepLink([url]);
+    if (link) deliverLink(link);
+    else if (/^https?:\/\//i.test(url)) shell.openExternal(url);
+  });
+
+  // DevTools mit Strg+Umschalt+I
+  win.webContents.on('before-input-event', (e, input) => {
+    if (input.type === 'keyDown' && input.control && input.shift && input.key.toLowerCase() === 'i') {
+      win.webContents.toggleDevTools(); e.preventDefault();
+    }
+    if (input.type === 'keyDown' && input.key === 'F5') { win.webContents.reload(); e.preventDefault(); }
+  });
+}
+
+function showWindow() {
+  if (!win) return;
+  if (win.isMinimized()) win.restore();
+  win.show(); win.focus();
+}
+
+function createTray() {
+  const img = nativeImage.createFromPath(TRAY_ICON);
+  tray = new Tray(img.isEmpty() ? nativeImage.createFromPath(ICON).resize({ width: 16, height: 16 }) : img);
+  tray.setToolTip('Nyx');
+  tray.setContextMenu(Menu.buildFromTemplate([
+    { label: 'Nyx öffnen', click: showWindow },
+    { type: 'separator' },
+    { label: 'Mikrofon stumm/an', click: () => win?.webContents.send('hotkey', 'mute') },
+    { label: 'Taub schalten', click: () => win?.webContents.send('hotkey', 'deafen') },
+    { type: 'separator' },
+    { label: 'Beenden', click: () => { quitting = true; app.quit(); } },
+  ]));
+  tray.on('click', showWindow);
+}
+
+// ---------- Rechte (Mikrofon, Kamera, Benachrichtigungen, Bildschirm) ----------
+function setupPermissions() {
+  const ses = session.defaultSession;
+  const allowed = new Set(['media', 'notifications', 'display-capture', 'fullscreen', 'clipboard-sanitized-write', 'clipboard-read', 'speaker-selection']);
+  ses.setPermissionRequestHandler((wc, perm, cb) => cb(allowed.has(perm)));
+  ses.setPermissionCheckHandler((wc, perm) => allowed.has(perm));
+
+  // Fallback für getDisplayMedia(): nimmt die Quelle, die im Nyx-Auswähler gewählt wurde
+  ses.setDisplayMediaRequestHandler(async (request, callback) => {
+    try {
+      const sources = await desktopCapturer.getSources({ types: ['screen', 'window'] });
+      const wanted = pendingSource && sources.find(s => s.id === pendingSource.id);
+      const src = wanted || sources.find(s => s.display_id === String(screen.getPrimaryDisplay().id)) || sources[0];
+      const audio = pendingSource?.audio && process.platform === 'win32' ? 'loopback' : undefined;
+      pendingSource = null;
+      callback(audio ? { video: src, audio } : { video: src });
+    } catch (e) {
+      console.error(e);
+      callback({});
+    }
+  });
+}
+
+// ---------- IPC ----------
+function setupIpc() {
+  ipcMain.on('win:minimize', () => win?.minimize());
+  ipcMain.on('win:maximize', () => { if (!win) return; win.isMaximized() ? win.unmaximize() : win.maximize(); });
+  ipcMain.on('win:close', () => win?.close());
+  ipcMain.handle('win:isMaximized', () => !!win?.isMaximized());
+  ipcMain.on('win:flash', (e, on) => { if (win && !win.isFocused()) win.flashFrame(!!on); });
+  ipcMain.on('win:show', () => showWindow());
+  ipcMain.on('win:badge', (e, count) => {
+    if (!win) return;
+    win.setOverlayIcon(count > 0 ? nativeImage.createFromPath(path.join(APP_DIR, 'assets', 'badge.png')) : null, count > 0 ? `${count} ungelesen` : '');
+  });
+
+  // Alle Bildschirme & Fenster für den eigenen Auswähler
+  ipcMain.handle('screen:sources', async () => {
+    const displays = screen.getAllDisplays();
+    const primaryId = String(screen.getPrimaryDisplay().id);
+    const sources = await desktopCapturer.getSources({
+      types: ['screen', 'window'], thumbnailSize: { width: 480, height: 270 }, fetchWindowIcons: true,
+    });
+    let screenNo = 0;
+    return sources
+      .filter(s => !s.name.startsWith('Nyx') || s.id.startsWith('screen'))
+      .map(s => {
+        const isScreen = s.id.startsWith('screen');
+        const d = isScreen ? displays.find(x => String(x.id) === s.display_id) : null;
+        if (isScreen) screenNo++;
+        return {
+          id: s.id,
+          type: isScreen ? 'screen' : 'window',
+          name: isScreen ? `Bildschirm ${screenNo}` : s.name,
+          primary: isScreen && s.display_id === primaryId,
+          width: d ? Math.round(d.size.width * d.scaleFactor) : null,
+          height: d ? Math.round(d.size.height * d.scaleFactor) : null,
+          hz: d?.displayFrequency || null,
+          thumb: s.thumbnail.isEmpty() ? null : s.thumbnail.toDataURL(),
+          icon: s.appIcon && !s.appIcon.isEmpty() ? s.appIcon.toDataURL() : null,
+        };
+      })
+      .sort((a, b) => (a.type === b.type ? (b.primary - a.primary) : a.type === 'screen' ? -1 : 1));
+  });
+  ipcMain.handle('screen:select', (e, src) => { pendingSource = src; return true; });
+
+  // Autostart
+  ipcMain.handle('autostart:get', () => app.getLoginItemSettings().openAtLogin);
+  ipcMain.handle('autostart:set', (e, on) => { app.setLoginItemSettings({ openAtLogin: !!on, args: ['--hidden'] }); return !!on; });
+
+  ipcMain.handle('app:version', () => app.getVersion());
+  ipcMain.on('app:quit', () => { quitting = true; app.quit(); });
+
+  // Einladungslink, mit dem Nyx gestartet wurde (App holt ihn ab, sobald sie bereit ist)
+  ipcMain.handle('deeplink:take', () => { const l = pendingLink; pendingLink = null; return l; });
+
+  // Cover-Suche für Animes, Filme & Serien
+  ipcMain.handle('media:search', async (e, { kind, q } = {}) => {
+    if (!MEDIA[kind] || typeof q !== 'string') return [];
+    q = q.trim().slice(0, 60);
+    if (q.length < 2) return [];
+    try {
+      const list = await MEDIA[kind](q);
+      return list.filter(x => x?.t).slice(0, 8).map(x => ({
+        t: String(x.t).slice(0, 80),
+        c: /^https:\/\//.test(x.c || '') ? x.c : null,
+        y: x.y ? String(x.y).slice(0, 4) : null,
+      }));
+    } catch (err) { console.warn('media search', kind, err.message); return []; }
+  });
+
+  // Updates
+  ipcMain.handle('update:check', () => checkUpdates(true));
+  ipcMain.on('update:install', () => {
+    quitting = true;
+    try { require('electron-updater').autoUpdater.quitAndInstall(); } catch { app.quit(); }
+  });
+}
+
+// ---------- Cover-Suche (kostenlose Quellen ohne Schlüssel) ----------
+const UA = 'Nyx-Desktop/1.0 (cover search)';
+async function getJSON(url, opts = {}) {
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), 7000);
+  try {
+    const r = await net.fetch(url, { ...opts, headers: { 'User-Agent': UA, Accept: 'application/json', ...(opts.headers || {}) }, signal: ctl.signal });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return await r.json();
+  } finally { clearTimeout(t); }
+}
+const MEDIA = {
+  // Animes: AniList
+  anime: async q => {
+    const query = 'query($q:String){Page(perPage:8){media(search:$q,type:ANIME,isAdult:false,sort:SEARCH_MATCH){title{romaji english} coverImage{large} seasonYear}}}';
+    const d = await getJSON('https://graphql.anilist.co', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ query, variables: { q } }) });
+    return (d?.data?.Page?.media || []).map(m => ({ t: m.title?.english || m.title?.romaji, c: m.coverImage?.large, y: m.seasonYear }));
+  },
+  // Serien: TVmaze
+  series: async q => {
+    const d = await getJSON(`https://api.tvmaze.com/search/shows?q=${encodeURIComponent(q)}`);
+    return (d || []).map(x => ({ t: x.show?.name, c: (x.show?.image?.medium || '').replace(/^http:/, 'https:'), y: x.show?.premiered }));
+  },
+  // Filme: Wikipedia (Filmplakate)
+  movies: async q => {
+    const url = 'https://en.wikipedia.org/w/api.php?action=query&format=json&formatversion=2&generator=search'
+      + `&gsrsearch=${encodeURIComponent(q + ' film')}&gsrlimit=12&prop=pageimages%7Cdescription&piprop=thumbnail&pithumbsize=300&pilicense=any`;
+    const d = await getJSON(url);
+    return (d?.query?.pages || [])
+      .filter(p => /\bfilm\b/i.test(p.description || '') && !/actor|actress|director|soundtrack|series/i.test(p.description || ''))
+      .sort((a, b) => a.index - b.index)
+      .map(p => ({
+        t: p.title.replace(/\s*\((?:\d{4}\s+)?(?:[A-Za-z-]+\s+)?film\)$/i, ''),
+        c: p.thumbnail && p.thumbnail.height > p.thumbnail.width ? p.thumbnail.source : null,
+        y: (p.description || '').match(/\b(19|20)\d{2}\b/)?.[0],
+      }));
+  },
+};
+
+// ---------- Globale Hotkeys (funktionieren auch im Spiel) ----------
+function setupHotkeys() {
+  const map = { 'CommandOrControl+Shift+M': 'mute', 'CommandOrControl+Shift+D': 'deafen' };
+  for (const [acc, action] of Object.entries(map)) {
+    try { globalShortcut.register(acc, () => win?.webContents.send('hotkey', action)); } catch {}
+  }
+}
+
+// ---------- Auto-Update über GitHub Releases ----------
+let updaterReady = false;
+function checkUpdates(manual = false) {
+  if (!app.isPackaged) return { status: 'dev' };
+  try {
+    const { autoUpdater } = require('electron-updater');
+    if (!updaterReady) {
+      updaterReady = true;
+      autoUpdater.autoDownload = true;
+      const send = (status, info) => win?.webContents.send('update:status', { status, version: info?.version });
+      autoUpdater.on('update-available', i => send('available', i));
+      autoUpdater.on('update-not-available', i => send('none', i));
+      autoUpdater.on('update-downloaded', i => send('ready', i));
+      autoUpdater.on('error', err => { console.warn('updater', err?.message); send('error'); });
+    }
+    autoUpdater.checkForUpdates().catch(() => {});
+    return { status: 'checking' };
+  } catch (e) {
+    return { status: 'error', message: e.message };
+  }
+}
+
+// ---------- Start ----------
+app.whenReady().then(() => {
+  registerProtocol();
+  setupPermissions();
+  setupIpc();
+  createWindow();
+  createTray();
+  setupHotkeys();
+  if (process.argv.includes('--hidden')) win.once('ready-to-show', () => win.hide());
+  setTimeout(() => checkUpdates(false), 8000);
+  setInterval(() => checkUpdates(false), 2 * 60 * 60 * 1000);
+});
+
+app.on('before-quit', () => { quitting = true; });
+app.on('will-quit', () => globalShortcut.unregisterAll());
+app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });

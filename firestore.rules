@@ -1,0 +1,281 @@
+rules_version = '2';
+
+// Sicherheitsregeln für Nyx – in der Firebase Console unter
+// Firestore Database → Regeln komplett einfügen und "Veröffentlichen" klicken.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function me() { return request.auth.uid; }
+    function pair(a, b) { return a < b ? a + '_' + b : b + '_' + a; }
+    function areFriends(a, b) {
+      return exists(/databases/$(database)/documents/friendships/$(pair(a, b)));
+    }
+    // Der Benutzername im Profil muss wirklich dieser Person gehören
+    function usernameOk(uid) {
+      return !('username' in request.resource.data)
+        || (resource != null && resource.data.get('username', null) == request.resource.data.username)
+        || getAfter(/databases/$(database)/documents/usernames/$(request.resource.data.username)).data.uid == uid;
+    }
+    function inCall(callId) {
+      let c = get(/databases/$(database)/documents/calls/$(callId)).data;
+      return c.caller == request.auth.uid || c.callee == request.auth.uid;
+    }
+
+    // ---------- Profile ----------
+    match /users/{uid} {
+      allow read: if signedIn();
+      allow create, update: if signedIn() && me() == uid && usernameOk(uid);
+      allow delete: if false;
+    }
+
+    // ---------- Eindeutige Benutzernamen ----------
+    match /usernames/{name} {
+      allow read: if signedIn();
+      allow create: if signedIn()
+        && request.resource.data.uid == me()
+        && name.matches('^[a-z0-9_.]{3,20}$');
+      allow delete: if signedIn() && resource.data.uid == me();
+      allow update: if false;
+    }
+
+    // ---------- Freundschaftsanfragen ----------
+    match /friendRequests/{id} {
+      allow read: if signedIn() && (resource.data.from == me() || resource.data.to == me());
+      allow create: if signedIn()
+        && request.resource.data.from == me()
+        && request.resource.data.to != me()
+        && id == me() + '_' + request.resource.data.to
+        && !areFriends(me(), request.resource.data.to);
+      allow delete: if signedIn() && (resource.data.from == me() || resource.data.to == me());
+      allow update: if false;
+    }
+
+    // ---------- Freundschaften ----------
+    match /friendships/{id} {
+      allow read: if signedIn() && me() in resource.data.members;
+      // Nur wer eine Anfrage BEKOMMEN hat, kann die Freundschaft erstellen (= annehmen)
+      allow create: if signedIn()
+        && request.resource.data.members.size() == 2
+        && me() in request.resource.data.members
+        && request.resource.data.members[0] < request.resource.data.members[1]
+        && id == request.resource.data.members[0] + '_' + request.resource.data.members[1]
+        && exists(/databases/$(database)/documents/friendRequests/$(
+             (request.resource.data.members[0] == me() ? request.resource.data.members[1] : request.resource.data.members[0]) + '_' + me()));
+      allow delete: if signedIn() && me() in resource.data.members;
+      allow update: if false;
+    }
+
+    // ---------- Chats (nur unter Freunden) ----------
+    match /chats/{chatId} {
+      allow get: if signedIn() && me() in chatId.split('_');
+      allow list: if signedIn() && me() in resource.data.members;
+      allow create, update: if signedIn()
+        && me() in chatId.split('_')
+        && request.resource.data.members == chatId.split('_')
+        && exists(/databases/$(database)/documents/friendships/$(chatId));
+
+      match /messages/{msgId} {
+        allow read: if signedIn() && me() in chatId.split('_');
+        allow create: if signedIn()
+          && me() in chatId.split('_')
+          && request.resource.data.from == me()
+          && request.resource.data.text is string
+          && request.resource.data.text.size() <= 2000
+          && exists(/databases/$(database)/documents/friendships/$(chatId));
+        allow delete: if signedIn() && resource.data.from == me();
+        // Eigene Nachrichten bearbeiten
+        allow update: if signedIn()
+          && resource.data.from == me()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['text', 'editedAt'])
+          && request.resource.data.text is string
+          && request.resource.data.text.size() > 0
+          && request.resource.data.text.size() <= 2000;
+      }
+    }
+
+    // ---------- Anrufe (Verbindungsaufbau) ----------
+    match /calls/{callId} {
+      allow read: if signedIn() && (resource.data.caller == me() || resource.data.callee == me());
+      allow create: if signedIn()
+        && request.resource.data.caller == me()
+        && areFriends(me(), request.resource.data.callee);
+      allow update: if signedIn()
+        && (resource.data.caller == me() || resource.data.callee == me())
+        && request.resource.data.caller == resource.data.caller
+        && request.resource.data.callee == resource.data.callee;
+      allow delete: if false;
+
+      match /{side}/{candId} {
+        allow read, create: if signedIn()
+          && (side == 'callerCandidates' || side == 'calleeCandidates')
+          && inCall(callId);
+      }
+    }
+
+    // =====================================================================
+    // Server (wie bei Discord)
+    // =====================================================================
+    function srvPath(sid) { return /databases/$(database)/documents/servers/$(sid); }
+    function memPath(sid, uid) { return /databases/$(database)/documents/servers/$(sid)/members/$(uid); }
+    function banPath(sid, uid) { return /databases/$(database)/documents/servers/$(sid)/bans/$(uid); }
+    function invPath(code) { return /databases/$(database)/documents/invites/$(code); }
+    function srv(sid) { return get(srvPath(sid)).data; }
+    function isMember(sid) { return signedIn() && exists(memPath(sid, me())); }
+    function isOwner(sid) { return signedIn() && srv(sid).ownerId == me(); }
+    function myRoles(sid) { return get(memPath(sid, me())).data.get('roles', []); }
+    // Hat ICH dieses Recht? (Besitzer → alles; @everyone; oder eine meiner Rollen; Administrator zählt immer)
+    function hasPerm(sid, p) {
+      let s = srv(sid);
+      return isMember(sid) && (
+        s.ownerId == me()
+        || s.get('everyone', []).hasAny([p, 'admin'])
+        || myRoles(sid).hasAny(s.get('permRoles', {}).get(p, []).concat(s.get('permRoles', {}).get('admin', [])))
+      );
+    }
+    function adminRoles(sid) { return srv(sid).get('permRoles', {}).get('admin', []); }
+    function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
+    function okName(n, max) { return n is string && n.size() > 0 && n.size() <= max; }
+    function okNick(n) { return n == null || (n is string && n.size() <= 32); }
+    function canSeeChannel(sid, cid) {
+      let c = get(/databases/$(database)/documents/servers/$(sid)/channels/$(cid)).data;
+      return !c.get('private', false) || hasPerm(sid, 'manageChannels') || myRoles(sid).hasAny(c.get('allowRoles', []));
+    }
+
+    match /servers/{sid} {
+      allow get: if isMember(sid);
+      allow list: if false;
+      // Server erstellen: man wird selbst Besitzer und erstes Mitglied (im selben Schritt)
+      allow create: if signedIn()
+        && request.resource.data.ownerId == me()
+        && okName(request.resource.data.name, 50)
+        && request.resource.data.roles == {}
+        && request.resource.data.permRoles == {}
+        && existsAfter(memPath(sid, me()));
+      allow update: if signedIn() && (
+        // Besitzer: alles, Besitz nur an ein Mitglied übertragbar
+        (resource.data.ownerId == me()
+          && (request.resource.data.ownerId == me() || exists(memPath(sid, request.resource.data.ownerId))))
+        // Server verwalten: Name, Bild, Banner, Beschreibung, Willkommens-Kanal
+        || (hasPerm(sid, 'manageServer')
+          && changed().hasOnly(['name', 'icon', 'banner', 'description', 'systemChannel'])
+          && okName(request.resource.data.name, 50))
+        // Rollen verwalten: Rollen & Rechte – Administrator kann nur der Besitzer vergeben
+        || (hasPerm(sid, 'manageRoles')
+          && changed().hasOnly(['roles', 'permRoles', 'everyone'])
+          && request.resource.data.permRoles.get('admin', []) == resource.data.get('permRoles', {}).get('admin', [])
+          && !request.resource.data.everyone.hasAny(['admin']))
+      );
+      allow delete: if isOwner(sid);
+
+      // ---------- Mitglieder ----------
+      match /members/{uid} {
+        allow read: if isMember(sid);
+        allow create: if signedIn() && uid == me()
+          && request.resource.data.uid == me()
+          && request.resource.data.roles == []
+          && okNick(request.resource.data.get('nick', null))
+          && request.resource.data.keys().hasOnly(['uid', 'roles', 'joinedAt', 'nick', 'via'])
+          && (
+            // a) beim Erstellen des eigenen Servers
+            (!exists(srvPath(sid)) && getAfter(srvPath(sid)).data.ownerId == me())
+            // b) mit gültiger Einladung (nicht abgelaufen, nicht voll, nicht gebannt)
+            || (request.resource.data.get('via', null) is string
+              && get(invPath(request.resource.data.via)).data.serverId == sid
+              && (get(invPath(request.resource.data.via)).data.expiresAt == null || get(invPath(request.resource.data.via)).data.expiresAt > request.time)
+              && (get(invPath(request.resource.data.via)).data.maxUses == 0 || get(invPath(request.resource.data.via)).data.uses < get(invPath(request.resource.data.via)).data.maxUses)
+              && getAfter(invPath(request.resource.data.via)).data.uses == get(invPath(request.resource.data.via)).data.uses + 1
+              && !exists(banPath(sid, me())))
+          );
+        allow update: if signedIn() && (
+          // eigener Nickname
+          (uid == me() && changed().hasOnly(['nick']) && okNick(request.resource.data.nick) && hasPerm(sid, 'changeNickname'))
+          // Nicknames anderer
+          || (changed().hasOnly(['nick']) && okNick(request.resource.data.nick) && hasPerm(sid, 'manageNicknames') && (uid != srv(sid).ownerId || isOwner(sid)))
+          // Rollen vergeben/entfernen (Admin-Rollen nur durch den Besitzer)
+          || (changed().hasOnly(['roles']) && request.resource.data.roles is list && hasPerm(sid, 'manageRoles')
+            && (isOwner(sid) || !request.resource.data.roles.toSet().difference(resource.data.roles.toSet()).hasAny(adminRoles(sid))))
+        );
+        allow delete: if signedIn() && (
+          // Server verlassen (der Besitzer kann nicht einfach gehen)
+          (uid == me() && srv(sid).ownerId != me())
+          // kicken / bannen (den Besitzer nie)
+          || (uid != srv(sid).ownerId && hasPerm(sid, 'kick'))
+          || (uid != srv(sid).ownerId && hasPerm(sid, 'ban') && existsAfter(banPath(sid, uid)))
+          // Server wird gelöscht
+          || (isOwner(sid) && !existsAfter(srvPath(sid)))
+        );
+      }
+
+      // ---------- Kanäle ----------
+      match /channels/{cid} {
+        allow read: if isMember(sid);
+        allow create: if ((!exists(srvPath(sid)) && getAfter(srvPath(sid)).data.ownerId == me()) || hasPerm(sid, 'manageChannels'))
+          && okName(request.resource.data.name, 40)
+          && request.resource.data.type in ['text', 'voice', 'category'];
+        allow update: if (hasPerm(sid, 'manageChannels') && okName(request.resource.data.name, 40))
+          // beim Senden einer Nachricht: "letzte Nachricht" aktualisieren
+          || (changed().hasOnly(['lastMessageAt', 'lastFrom', 'lastText'])
+            && request.resource.data.lastFrom == me()
+            && hasPerm(sid, 'sendMessages') && canSeeChannel(sid, cid));
+        allow delete: if hasPerm(sid, 'manageChannels');
+
+        match /messages/{mid} {
+          allow read: if isMember(sid) && canSeeChannel(sid, cid);
+          allow create: if isMember(sid)
+            && request.resource.data.from == me()
+            && request.resource.data.text is string
+            && request.resource.data.text.size() <= 2000
+            && (request.resource.data.text.size() > 0 || request.resource.data.get('type', '') == 'join')
+            && hasPerm(sid, 'sendMessages')
+            && canSeeChannel(sid, cid);
+          allow update: if isMember(sid)
+            && resource.data.from == me()
+            && changed().hasOnly(['text', 'editedAt'])
+            && request.resource.data.text is string
+            && request.resource.data.text.size() > 0
+            && request.resource.data.text.size() <= 2000;
+          allow delete: if isMember(sid) && (resource.data.from == me() || hasPerm(sid, 'manageMessages'));
+        }
+      }
+
+      // ---------- Einladungen (Liste in den Servereinstellungen) ----------
+      match /invites/{code} {
+        allow get: if isMember(sid);
+        allow list: if hasPerm(sid, 'manageServer');
+        allow create: if request.resource.data.createdBy == me() && hasPerm(sid, 'invite');
+        allow delete: if isMember(sid) && (resource.data.createdBy == me() || hasPerm(sid, 'manageServer'));
+      }
+
+      // ---------- Banns ----------
+      match /bans/{uid} {
+        allow read: if hasPerm(sid, 'ban');
+        allow create: if hasPerm(sid, 'ban') && uid != srv(sid).ownerId && uid != me() && request.resource.data.by == me();
+        allow delete: if hasPerm(sid, 'ban');
+      }
+    }
+
+    // ---------- Einladungslinks (jeder mit dem Code sieht die Vorschau) ----------
+    match /invites/{code} {
+      allow get: if signedIn();
+      allow list: if false;
+      allow create: if signedIn()
+        && code.matches('^[A-Za-z0-9]{6,16}$')
+        && request.resource.data.createdBy == me()
+        && request.resource.data.uses == 0
+        && hasPerm(request.resource.data.serverId, 'invite');
+      // Beim Beitreten: Zähler genau um 1 erhöhen – nur wer gerade Mitglied wird
+      allow update: if signedIn()
+        && changed().hasOnly(['uses'])
+        && request.resource.data.uses == resource.data.uses + 1
+        && !exists(memPath(resource.data.serverId, me()))
+        && existsAfter(memPath(resource.data.serverId, me()));
+      allow delete: if signedIn() && (resource.data.createdBy == me() || hasPerm(resource.data.serverId, 'manageServer'));
+    }
+
+    // ---------- Meine Serverliste (Reihenfolge in der Serverleiste) ----------
+    match /userServers/{uid} {
+      allow read, write: if signedIn() && uid == me();
+    }
+  }
+}

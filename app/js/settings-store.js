@@ -1,0 +1,58 @@
+// Lokale Einstellungen (pro Gerät) – gespeichert im Browser
+const KEY = 'nyx.settings.v1';
+
+export const DEFAULTS = {
+  // Sprache & Video
+  inputDevice: 'default',
+  outputDevice: 'default',
+  videoDevice: 'default',
+  inputVolume: 100,
+  outputVolume: 100,
+  noiseSuppression: true,
+  echoCancellation: true,
+  autoGain: true,
+  pushToTalk: false,
+  pttKey: 'KeyV',
+  pttLabel: 'V',
+  // Streaming
+  streamRes: '1440',
+  streamFps: 60,
+  streamAudio: true,
+  showStats: true,
+  // Sounds
+  sounds: true,
+  messageSound: true,
+  ringtone: 'nyx',
+  messageTone: 'nyx',
+  ringVolume: 80,
+  desktopNotifs: true,
+  // Darstellung
+  theme: 'nebula',
+  particles: true,
+  animations: true,
+  compact: false,
+};
+
+function load() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(KEY)) || {};
+    // Einmalig für ältere Versionen: neuen Klingelton + Windows-Benachrichtigungen aktivieren
+    if (Object.keys(saved).length && !('messageTone' in saved)) {
+      if (saved.ringtone === 'neon') saved.ringtone = 'nyx';
+      saved.desktopNotifs = true;
+    }
+    return { ...DEFAULTS, ...saved };
+  }
+  catch { return { ...DEFAULTS }; }
+}
+
+export const settings = load();
+const subs = new Set();
+
+export function setSetting(key, value) {
+  settings[key] = value;
+  localStorage.setItem(KEY, JSON.stringify(settings));
+  subs.forEach(fn => { try { fn(key, value); } catch (e) { console.error(e); } });
+}
+
+export function onSetting(fn) { subs.add(fn); return () => subs.delete(fn); }

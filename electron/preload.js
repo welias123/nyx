@@ -1,0 +1,48 @@
+// Sichere Brücke zwischen App-Oberfläche und Windows-Funktionen
+const { contextBridge, ipcRenderer } = require('electron');
+
+const listen = (channel, cb) => {
+  const fn = (e, data) => cb(data);
+  ipcRenderer.on(channel, fn);
+  return () => ipcRenderer.removeListener(channel, fn);
+};
+
+contextBridge.exposeInMainWorld('nyx', {
+  desktop: true,
+  platform: process.platform,
+  win: {
+    minimize: () => ipcRenderer.send('win:minimize'),
+    maximize: () => ipcRenderer.send('win:maximize'),
+    close: () => ipcRenderer.send('win:close'),
+    show: () => ipcRenderer.send('win:show'),
+    isMaximized: () => ipcRenderer.invoke('win:isMaximized'),
+    onMaximized: cb => listen('win:maximized', cb),
+    flash: on => ipcRenderer.send('win:flash', on),
+    badge: count => ipcRenderer.send('win:badge', count),
+  },
+  screen: {
+    sources: () => ipcRenderer.invoke('screen:sources'),
+    select: src => ipcRenderer.invoke('screen:select', src),
+  },
+  onHotkey: cb => listen('hotkey', cb),
+  autostart: {
+    get: () => ipcRenderer.invoke('autostart:get'),
+    set: on => ipcRenderer.invoke('autostart:set', on),
+  },
+  app: {
+    version: () => ipcRenderer.invoke('app:version'),
+    quit: () => ipcRenderer.send('app:quit'),
+  },
+  update: {
+    check: () => ipcRenderer.invoke('update:check'),
+    install: () => ipcRenderer.send('update:install'),
+    onStatus: cb => listen('update:status', cb),
+  },
+  media: {
+    search: (kind, q) => ipcRenderer.invoke('media:search', { kind, q }),
+  },
+  deeplink: {
+    take: () => ipcRenderer.invoke('deeplink:take'),
+    on: cb => listen('deeplink', cb),
+  },
+});
