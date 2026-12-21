@@ -6,6 +6,8 @@ const {
 const path = require('path');
 const fs = require('fs');
 const { spawn } = require('child_process');
+const http = require('http');
+const crypto = require('crypto');
 const { pathToFileURL } = require('url');
 
 const APP_DIR = path.join(__dirname, '..', 'app');
@@ -157,6 +159,47 @@ function setupPermissions() {
 }
 
 // ---------- IPC ----------
+// ---------- Bildschirm über die Grafikkarte aufnehmen (wie Discord/OBS) ----------
+// NyxCapture.exe holt das Bild per DXGI direkt aus der GPU, die Grafikkarte verkleinert es.
+// Die fertigen Bilder gehen über einen lokalen Mini-Server (nur 127.0.0.1, geheimer Link) an Nyx.
+let gpuCap = null;
+const helperExe = name => app.isPackaged ? path.join(process.resourcesPath, name) : path.join(__dirname, '..', 'native', name);
+function stopGpuCap() {
+  const g = gpuCap; gpuCap = null;
+  if (!g) return;
+  try { g.cp.stdin.end(); } catch {}
+  try { g.cp.kill(); } catch {}
+  try { g.server.close(); } catch {}
+}
+function startGpuCap(o) {
+  stopGpuCap();
+  const exe = helperExe('NyxCapture.exe');
+  if (!fs.existsSync(exe)) return Promise.resolve({ error: 'NyxCapture.exe fehlt' });
+  return new Promise(resolve => {
+    let done = false, err = '';
+    const finish = v => { if (!done) { done = true; resolve(v); } };
+    const cp = spawn(exe, [String(process.pid), String(Math.round(o.x)), String(Math.round(o.y)), String(o.h | 0), String(o.fps | 0), o.cursor === false ? '0' : '1'], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    const token = crypto.randomBytes(16).toString('hex');
+    const server = http.createServer((req, res) => {
+      if (req.url !== '/' + token || gpuCap?.cp !== cp || gpuCap.taken) { res.writeHead(404); res.end(); return; }
+      gpuCap.taken = true;
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' });
+      cp.stdout.pipe(res);
+      res.on('close', () => { if (gpuCap?.cp === cp) stopGpuCap(); });
+    });
+    gpuCap = { cp, server, taken: false };
+    cp.stderr.on('data', d => {
+      err += d;
+      const m = /OK (\d+) (\d+) (\d+)/.exec(err);
+      if (m && !done) server.listen(0, '127.0.0.1', () => finish({ url: `http://127.0.0.1:${server.address().port}/${token}`, w: +m[1], h: +m[2], hz: +m[3] }));
+      else if (/FEHLER/.test(err)) finish({ error: err.trim() });
+    });
+    cp.on('error', e => { finish({ error: String(e) }); if (gpuCap?.cp === cp) stopGpuCap(); });
+    cp.on('exit', () => { finish({ error: err.trim() || 'beendet' }); if (gpuCap?.cp === cp) stopGpuCap(); });
+    setTimeout(() => { if (!done) { finish({ error: 'Zeitüberschreitung' }); if (gpuCap?.cp === cp) stopGpuCap(); } }, 5000);
+  });
+}
+
 // ---------- PC-Ton ohne Nyx (kein Echo der eigenen Stimme im Stream) ----------
 // NyxAudio.exe nimmt den ganzen PC-Sound auf, aber ohne alles, was Nyx selbst abspielt.
 let sysAudio = null;
@@ -192,6 +235,8 @@ function startSysAudio(wc) {
 
 function setupIpc() {
   ipcMain.handle('sysaudio:start', e => startSysAudio(e.sender));
+  ipcMain.handle('gpucap:start', (e, o) => startGpuCap(o || {}));
+  ipcMain.on('gpucap:stop', () => stopGpuCap());
   ipcMain.on('sysaudio:stop', () => stopSysAudio());
   ipcMain.on('win:minimize', () => win?.minimize());
   ipcMain.on('win:maximize', () => { if (!win) return; win.isMaximized() ? win.unmaximize() : win.maximize(); });
@@ -226,6 +271,7 @@ function setupIpc() {
           width: d ? Math.round(d.size.width * d.scaleFactor) : null,
           height: d ? Math.round(d.size.height * d.scaleFactor) : null,
           hz: d?.displayFrequency || null,
+          pt: d ? screen.dipToScreenPoint({ x: d.bounds.x + Math.floor(d.bounds.width / 2), y: d.bounds.y + Math.floor(d.bounds.height / 2) }) : null,
           thumb: s.thumbnail.isEmpty() ? null : s.thumbnail.toDataURL(),
           icon: s.appIcon && !s.appIcon.isEmpty() ? s.appIcon.toDataURL() : null,
         };
@@ -353,5 +399,5 @@ app.whenReady().then(() => {
 });
 
 app.on('before-quit', () => { quitting = true; });
-app.on('will-quit', () => { globalShortcut.unregisterAll(); stopSysAudio(); });
+app.on('will-quit', () => { globalShortcut.unregisterAll(); stopSysAudio(); stopGpuCap(); });
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });

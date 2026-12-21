@@ -20,6 +20,7 @@ contextBridge.exposeInMainWorld('nyx', {
     flash: on => ipcRenderer.send('win:flash', on),
     badge: count => ipcRenderer.send('win:badge', count),
   },
+  gpucap: { start: o => ipcRenderer.invoke('gpucap:start', o), stop: () => ipcRenderer.send('gpucap:stop') },
   sysaudio: {
     start: () => ipcRenderer.invoke('sysaudio:start'),
     stop: () => ipcRenderer.send('sysaudio:stop'),

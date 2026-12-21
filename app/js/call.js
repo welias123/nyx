@@ -709,6 +709,20 @@ async function captureDesktop(src, q, audio) {
   const capH = native ? Math.min(src.height, 2160) : q.h;
   const mandatory = { chromeMediaSource: 'desktop', chromeMediaSourceId: src.id, maxFrameRate: q.fps, maxWidth: capW, maxHeight: capH };
   const wantAudio = audio && src.type === 'screen';
+  // Am besten: ganzer Bildschirm über die Grafikkarte (60–144 FPS statt ~30)
+  if (src.type === 'screen' && src.pt && desktop?.gpucap && window.MediaStreamTrackGenerator) {
+    try {
+      const vt = await gpuScreenTrack(src, q);
+      if (vt) {
+        const ms = new MediaStream([vt]);
+        if (wantAudio) {
+          const at = desktop.sysaudio ? await systemAudioTrack().catch(() => null) : null;
+          if (at) ms.addTrack(at); else toast('PC-Sound konnte nicht aufgenommen werden – Stream läuft ohne Ton.', 'warn');
+        }
+        return ms;
+      }
+    } catch (e) { console.warn('GPU-Aufnahme', e); }
+  }
   // Bevorzugt: PC-Ton OHNE Nyx selbst – sonst hört dein Freund seine eigene Stimme im Stream (Echo)
   if (wantAudio && desktop?.sysaudio && window.MediaStreamTrackGenerator) {
     try {
@@ -732,6 +746,74 @@ async function captureDesktop(src, q, audio) {
     await desktop.screen.select({ id: src.id, audio: wantAudio });
     return navigator.mediaDevices.getDisplayMedia({ video: { width: { ideal: q.w }, height: { ideal: q.h }, frameRate: { ideal: q.fps, max: q.fps } }, audio: wantAudio });
   }
+}
+
+// Bildschirm über die Grafikkarte: NyxCapture.exe liefert fertige NV12-Bilder in Zielgröße,
+// daraus wird eine Videospur für WebRTC. Gibt null zurück, wenn das nicht geht (dann alter Weg).
+export async function gpuScreenTrack(src, q) {
+  const r = await desktop.gpucap.start({ x: src.pt.x, y: src.pt.y, h: q.key === 'source' ? 0 : q.h, fps: q.fps, cursor: true });
+  if (!r?.url) { console.warn('GPU-Aufnahme nicht möglich:', r?.error); return null; }
+  const ac = new AbortController();
+  let res;
+  try { res = await fetch(r.url, { signal: ac.signal, cache: 'no-store' }); } catch (e) { desktop.gpucap.stop(); throw e; }
+  const reader = res.body.getReader();
+  const gen = new MediaStreamTrackGenerator({ kind: 'video' });
+  const writer = gen.writable.getWriter();
+  let stopped = false, last = null, pending = 0;
+  const hdr = new Uint8Array(16), dv = new DataView(hdr.buffer);
+  let hn = 0, frame = null, fn = 0, need = 0, w = 0, h = 0;
+  const cs = { primaries: 'bt709', transfer: 'bt709', matrix: 'bt709', fullRange: false };
+  const st = gen.nyxStats = { in: 0, out: 0, drop: 0 };
+  const push = vf => {
+    st.in++;
+    if (stopped || pending > 2) { st.drop++; vf.close(); return; }
+    st.out++;   // Encoder hängt hinterher → Bild auslassen statt stauen
+    pending++;
+    writer.write(vf).then(() => pending--, () => pending--);
+  };
+  const emit = type => {
+    const timestamp = Math.round(performance.now() * 1000);
+    if (type === 1) { if (last) push(new VideoFrame(last, { timestamp })); return; }
+    const vf = new VideoFrame(frame, { format: 'NV12', codedWidth: w, codedHeight: h, timestamp, colorSpace: cs });
+    try { last?.close(); } catch {}
+    last = vf.clone();
+    push(vf);
+  };
+  (async () => {
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done || stopped) break;
+        let off = 0; const n = value.length;
+        while (off < n) {
+          if (!need) {
+            const take = Math.min(16 - hn, n - off);
+            hdr.set(value.subarray(off, off + take), hn); hn += take; off += take;
+            if (hn < 16) break;
+            hn = 0;
+            const type = dv.getInt32(4, true); w = dv.getInt32(8, true); h = dv.getInt32(12, true);
+            if (type === 1) { emit(1); continue; }
+            need = w * h * 3 / 2;
+            if (!frame || frame.length !== need) frame = new Uint8Array(need);
+            fn = 0;
+          } else {
+            const take = Math.min(need - fn, n - off);
+            frame.set(value.subarray(off, off + take), fn); fn += take; off += take;
+            if (fn === need) { need = 0; emit(0); }
+          }
+        }
+      }
+    } catch {}
+    if (!stopped) { stopped = true; desktop.gpucap.stop(); try { last?.close(); } catch {} try { await writer.close(); } catch {} }
+  })();
+  const stop0 = gen.stop.bind(gen);
+  gen.stop = () => {
+    if (stopped) return stop0();
+    stopped = true; ac.abort(); desktop.gpucap.stop();
+    try { last?.close(); } catch {}
+    stop0();
+  };
+  return gen;
 }
 
 // Macht aus den Daten von NyxAudio.exe (48 kHz, Stereo, 16 Bit) eine Audiospur für WebRTC

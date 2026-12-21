@@ -1,7 +1,7 @@
 {
   "name": "nyx",
   "productName": "Nyx",
-  "version": "1.1.9",
+  "version": "1.2.0",
   "description": "Nyx – Chat, Anrufe & Bildschirm teilen mit deinen Freunden",
   "main": "electron/main.js",
   "author": "Elias",
@@ -64,6 +64,10 @@
       }
     ],
     "extraResources": [
+      {
+        "from": "native/NyxCapture.exe",
+        "to": "NyxCapture.exe"
+      },
       {
         "from": "native/NyxAudio.exe",
         "to": "NyxAudio.exe"

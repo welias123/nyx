@@ -33,6 +33,9 @@ jobs:
       - name: Icons erzeugen
         run: npm run icon
 
+      - name: GPU-Aufnahme bauen (NyxCapture.exe – Bildschirm über die Grafikkarte)
+        shell: pwsh
+        run: '& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" -nologo -optimize+ -platform:x64 -target:exe -out:native\NyxCapture.exe native\NyxCapture.cs; if (!(Test-Path native\NyxCapture.exe)) { exit 1 }'
       - name: Ton-Helfer bauen (NyxAudio.exe – PC-Sound ohne Nyx, kein Echo)
         shell: pwsh
         run: '& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" -nologo -optimize+ -platform:x64 -target:exe -out:native\NyxAudio.exe native\NyxAudio.cs; if (!(Test-Path native\NyxAudio.exe)) { exit 1 }'
