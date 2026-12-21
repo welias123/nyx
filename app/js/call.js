@@ -87,7 +87,7 @@ function applyOutput() {
   if (!C) return;
   const vol = settings.outputVolume / 100;
   for (const [a, k] of [[C.audioEl, 'peerVol'], [C.screenAudioEl, 'streamVol']]) {
-    a.muted = callState.deaf;
+    a.muted = callState.deaf || (a === C.screenAudioEl && !!C.streamHidden);
     a.volume = Math.min(1, vol * (C[k] ?? 1));
     if (a.setSinkId) a.setSinkId(settings.outputDevice === 'default' ? '' : settings.outputDevice).catch(() => {});
   }
@@ -803,7 +803,8 @@ function buildStage() {
         <div class="tile-badge live">${icon('live')} LIVE</div><div class="stream-stats"></div>
         <div class="tile-name">${icon('screen')}<span>${esc(peer.displayName)}s Bildschirm</span></div>
         <div class="tile-tools"><label class="vol" title="Stream-Lautstärke">${icon('volume')}<input type="range" min="0" max="100" value="100" data-c="svol"></label>
-          <button class="icon-btn sm" data-c="tile-fs" title="Vollbild">${icon('maximize')}</button></div>
+          <button class="icon-btn sm" data-c="tile-fs" title="Vollbild">${icon('maximize')}</button>
+          <button class="icon-btn sm" data-c="close-stream" title="Stream schließen">${icon('x')}</button></div>
       </div>
       <div class="tile screen-tile mine" data-tile="my-screen" hidden>
         <video autoplay playsinline muted></video>
@@ -813,6 +814,7 @@ function buildStage() {
       </div>
       <div class="tile user-tile" data-tile="peer">
         <video autoplay playsinline></video>
+        <button class="watch-btn" data-c="watch-stream" hidden>${icon('live')} Stream ansehen</button>
         <div class="tile-av">${avatarHTML(peer, 84)}</div>
         <div class="tile-name"><span>${esc(peer.displayName)}</span><i class="mic-off">${icon('micOff')}</i></div>
         <div class="tile-tools"><label class="vol" title="Lautstärke">${icon('volume')}<input type="range" min="0" max="100" value="${Math.round(C.peerVol * 100)}" data-c="pvol"></label></div>
@@ -841,6 +843,11 @@ function buildStage() {
     if (c === 'hangup') hangup();
     if (c === 'fs') toggleFs(C.stageEl);
     if (c === 'tile-fs') toggleFs(e.target.closest('.tile'));
+    if (c === 'close-stream' || c === 'watch-stream') {
+      C.streamHidden = c === 'close-stream';
+      if (C.streamHidden && document.fullscreenElement?.dataset?.tile === 'peer-screen') document.exitFullscreen().catch(() => {});
+      applyOutput(); renderStage();
+    }
   });
   C.stageEl.addEventListener('contextmenu', e => {
     const t = e.target.closest('[data-tile="peer"], [data-tile="peer-screen"]');
@@ -960,9 +967,12 @@ function renderStage() {
   pe.classList.toggle('cam-on', !!rs.cam);
   pe.classList.toggle('muted', rs.mic === false);
   pe.classList.toggle('waiting', C.status === 'ringing' || C.status === 'waiting');
-  s.querySelector('[data-tile="peer-screen"]').hidden = !rs.screen;
+  if (!rs.screen && C.streamHidden) { C.streamHidden = false; applyOutput(); } // neuer Stream startet wieder offen
+  const showPeer = !!rs.screen && !C.streamHidden;
+  s.querySelector('[data-tile="peer-screen"]').hidden = !showPeer;
+  pe.querySelector('.watch-btn').hidden = !(rs.screen && C.streamHidden);
   s.querySelector('[data-tile="my-screen"]').hidden = !C.screen;
-  s.querySelector('.stage-main').classList.toggle('has-screen', !!(rs.screen || C.screen));
+  s.querySelector('.stage-main').classList.toggle('has-screen', !!(showPeer || C.screen));
   const ctrl = (c, ic, on, title) => { const b = s.querySelector(`[data-c="${c}"]`); b.innerHTML = icon(ic); b.classList.toggle('off', !on); b.title = title; };
   ctrl('mic', callState.muted ? 'micOff' : 'mic', !callState.muted, callState.muted ? 'Stummschaltung aufheben' : 'Stummschalten');
   ctrl('deaf', callState.deaf ? 'headphonesOff' : 'headphones', !callState.deaf, callState.deaf ? 'Ton an' : 'Taub schalten');
