@@ -279,7 +279,9 @@ export function preferH264(tx) {
 // WebRTC startet normalerweise mit ~0,3 Mbit/s und regelt nur langsam hoch – ein 2K-Stream wäre
 // dann die ersten 10–20 Sekunden matschig. Diese Codec-Hinweise lassen ihn sofort mit hoher Bitrate starten.
 // Untergrenze: Steht das Bild eine Weile still (Menü, Ladebildschirm), soll die Leitung danach nicht bei fast 0 neu anfangen müssen
-const START_KBPS = 12000, MIN_KBPS = 2500, MAX_KBPS = 60000;
+// Start bei 6 Mbit/s: Mit 12 schoss der Stream bei normalem Heim-Upload sofort über die Leitung, verlor viele Pakete
+// und die Bitrate stürzte für lange Zeit ab. Schnelle Leitungen findet WebRTC trotzdem in wenigen Sekunden.
+const START_KBPS = 6000, MIN_KBPS = 2500, MAX_KBPS = 60000;
 export function boostSdp(desc) {
   if (!desc?.sdp) return desc;
   const extra = `x-google-start-bitrate=${START_KBPS};x-google-min-bitrate=${MIN_KBPS};x-google-max-bitrate=${MAX_KBPS}`;
@@ -300,7 +302,13 @@ export function boostSdp(desc) {
 // Kommt beim Zuschauer Paketverlust an, ist der Upload voll: Dann die Bitrate etwas unter das stellen, was die Leitung
 // wirklich schafft. So pumpt der Stream nicht ständig zwischen scharf und matschig/ruckelig, und es bleibt Upload
 // zum Zocken übrig. Läuft es wieder sauber, geht es Schritt für Schritt zurück nach oben. Die Auflösung bleibt immer.
-export const newBwGuard = q => ({ q, cap: q.br, bad: 0, good: 0, last: 0, bytes: null, t: 0, sent: null, lost: null });
+export const newBwGuard = q => ({ q, cap: q.br, bad: 0, good: 0, last: 0, bytes: null, t: 0, sent: null, lost: null, step: 0, low: 0, high: 0, stepT: 0, w: 0, h: 0 });
+// Wie Discord: Reicht das Internet nicht für die gewählte Auflösung, wird sie stufenweise kleiner (z. B. 1080p -> 720p),
+// statt dass das Bild pixelig wird und Bilder verloren gehen. Die FPS bleiben. Wird die Leitung wieder frei, geht es zurück.
+const RES_STEPS = [1, 1.5, 2];
+async function setStepScale(sender, scale) {
+  try { const p = sender.getParameters(); if (!p.encodings?.length) return; if (Math.abs((p.encodings[0].scaleResolutionDownBy || 1) - scale) < 0.01) return; p.encodings[0].scaleResolutionDownBy = scale; await sender.setParameters(p); } catch {}
+}
 async function setMaxBitrate(sender, br) {
   try { const p = sender.getParameters(); if (!p.encodings?.length) return; p.encodings[0].maxBitrate = br; await sender.setParameters(p); } catch {}
 }
@@ -323,6 +331,18 @@ export async function guardScreenBitrate(sender, q, g) {
   let loss = 0;
   if (rin && g.lost != null && out.packetsSent > g.sent) loss = Math.max(0, rin.packetsLost - g.lost) / (out.packetsSent - g.sent);
   if (rin) { g.lost = rin.packetsLost; g.sent = out.packetsSent; }
+  // --- Auflösung an die Leitung anpassen (Ziel-Bitrate des Encoders = was WebRTC gerade für machbar hält) ---
+  const tgt = out.targetBitrate || 0;
+  if (g.base == null) { try { g.base = sender.getParameters().encodings?.[0]?.scaleResolutionDownBy || 1; } catch { g.base = 1; } }
+  if (tgt > 0) {
+    if (tgt < q.br * 0.4) { g.low++; g.high = 0; } else if (tgt >= q.br * 0.75) { g.high++; g.low = 0; } else { g.low = 0; g.high = 0; }
+    let want = g.step;
+    if (g.low >= 3 && g.step < RES_STEPS.length - 1 && now - g.stepT > 6000) want = g.step + 1;
+    else if (g.high >= 6 && g.step > 0 && now - g.stepT > 10000) want = g.step - 1;
+    if (want !== g.step) { g.step = want; g.stepT = now; g.low = 0; g.high = 0; }
+  }
+  await setStepScale(sender, g.base * RES_STEPS[g.step]); // auch wenn setEncoding die Skalierung zwischendurch zurücksetzt
+  g.w = out.frameWidth || g.w; g.h = out.frameHeight || g.h;
   const busy = rate > g.cap * 0.6 || out.qualityLimitationReason === 'bandwidth';
   const floor = Math.max(3_000_000, q.br * 0.5);
   if (loss > 0.05 && busy && rate > 0) {
@@ -339,7 +359,7 @@ export async function guardScreenBitrate(sender, q, g) {
     }
   }
 }
-export const guardNote = (g, q) => g && q && g.cap < q.br * 0.95 ? ` · an Upload angepasst (${Math.round(g.cap / 1e6)} Mbit/s)` : '';
+export const guardNote = (g, q) => g && q && g.step > 0 && g.w ? ` · an dein Internet angepasst (${g.w}×${g.h})` : g && q && g.cap < q.br * 0.95 ? ` · an Upload angepasst (${Math.round(g.cap / 1e6)} Mbit/s)` : '';
 // Zuschauer: kleiner Puffer (~0,12 s) fängt kurze Internet-Schwankungen ab, statt dass das Bild hakt
 // Zuschauen: 0,3 s Puffer (Discord-Streams laufen ähnlich verzögert). In der Zeit kommen verlorene Pakete
 // nochmal an, BEVOR das Bild sie braucht – sonst stockt das Bild bei jedem kleinen Aussetzer der Leitung.
