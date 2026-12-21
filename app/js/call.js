@@ -16,9 +16,11 @@ export const RESOLUTIONS = [
   { key: '1080', label: '1080p', sub: 'Full HD', w: 1920, h: 1080 },
   { key: '1440', label: '1440p', sub: '2K', w: 2560, h: 1440 },
 ];
-export const FPS = [30, 60];
-// Mbit/s bei 30/60 FPS
-const BITRATE = { 1080: [5, 7], 1440: [8, 12] };
+// 120 FPS gibt es nur für 1080p (1440p mit 120 FPS bräuchte ~23 Mbit/s Upload – das schafft kaum ein Heim-Internet)
+export const FPS = [30, 60, 120];
+// Mbit/s bei 30/60/120 FPS
+const BITRATE = { 1080: [5, 7, 12], 1440: [8, 12, 12] };
+export const fpsAllowed = (resKey, f) => f !== 120 || resKey === '1080';
 export const nearestFps = f => FPS.reduce((a, b) => (Math.abs(b - f) < Math.abs(a - f) ? b : a), 60);
 // Kommen kaum Bilder an, gibt es zwei Gründe: Es bewegt sich wirklich nichts (das meldet der Sender mit) – oder die Verbindung hakt.
 // still: true = Sender sagt Standbild, false = Sender sagt Bewegung, undefined = unbekannt
@@ -30,6 +32,7 @@ export const fpsTxt = (fps, mbps, still) => still === true ? `${fps > 2 ? `${fps
 export function qualityOf(resKey = settings.streamRes, fps = settings.streamFps) {
   const r = RESOLUTIONS.find(x => x.key === resKey) || RESOLUTIONS[0];
   fps = nearestFps(Number(fps) || 60);
+  if (!fpsAllowed(r.key, fps)) fps = 60;
   const br = BITRATE[r.key][FPS.indexOf(fps)] * 1e6;
   return { ...r, fps, br };
 }
@@ -780,7 +783,7 @@ export function openStreamDialog() {
 
 // Auswahl: Bildschirm/Fenster + Qualität. Wird von Anrufen und Sprachkanälen benutzt.
 export function openStreamPicker(onPicked) {
-  let res = settings.streamRes, fps = nearestFps(Number(settings.streamFps) || 60), audio = settings.streamAudio;
+  let res = qualityOf().key, fps = qualityOf().fps, audio = settings.streamAudio;
   let sources = [], selected = null, tab = 'screen';
 
   const { el: m, close } = openModal(`
@@ -791,7 +794,7 @@ export function openStreamPicker(onPicked) {
         <div class="src-grid" id="src-grid"><div class="src-loading"><div class="loader-ring sm"></div>Suche Bildschirme…</div></div>`
       : `<p class="muted small">Im nächsten Schritt wählst du, was du teilst: einen <b>Tab</b>, ein <b>Fenster</b> oder einen <b>ganzen Bildschirm</b>.</p>`}
       <div class="q-row"><span class="q-label">Auflösung</span><div class="q-opts" id="q-res">${RESOLUTIONS.map(r => `<button data-r="${r.key}" class="${r.key === res ? 'active' : ''}">${r.label}${r.sub ? `<small>${r.sub}</small>` : ''}</button>`).join('')}</div></div>
-      <div class="q-row"><span class="q-label">Bildrate</span><div class="q-opts" id="q-fps">${FPS.map(f => `<button data-f="${f}" class="${f === fps ? 'active' : ''}">${f} FPS</button>`).join('')}</div></div>
+      <div class="q-row"><span class="q-label">Bildrate</span><div class="q-opts" id="q-fps">${FPS.map(f => `<button data-f="${f}" class="${f === fps ? 'active' : ''}">${f} FPS${f === 120 ? '<small>nur 1080p</small>' : ''}</button>`).join('')}</div></div>
       <label class="toggle-row"><span><b>Ton übertragen</b><small class="muted">Spiel-/PC-Sound mitsenden (nur bei ganzem Bildschirm)</small></span>
         <input type="checkbox" class="switch" id="q-audio" ${audio ? 'checked' : ''}></label>
       <p class="q-info muted small" id="q-info"></p>
@@ -806,8 +809,10 @@ export function openStreamPicker(onPicked) {
     info.textContent = `${q.label}${q.sub ? ' (' + q.sub + ')' : ''} · ${fps} FPS · bis ${(q.br / 1e6).toFixed(0)} Mbit/s. Dafür brauchst du ca. ${uploadNeed(q)} Mbit/s Upload.${hz && fps > hz + 1 ? ` Achtung: Dieser Bildschirm hat nur ${hz} Hz – mehr als ${hz} FPS gehen damit nicht.` : ''}${fps > 60 ? ' Wie viele FPS wirklich ankommen, hängt von deinem PC ab – die echten FPS siehst du oben rechts im Stream.' : ''}`;
   };
   updInfo();
-  m.querySelector('#q-res').addEventListener('click', e => { const b = e.target.closest('[data-r]'); if (!b) return; res = b.dataset.r; m.querySelectorAll('[data-r]').forEach(x => x.classList.toggle('active', x === b)); setSetting('streamRes', res); updInfo(); });
-  m.querySelector('#q-fps').addEventListener('click', e => { const b = e.target.closest('[data-f]'); if (!b) return; fps = Number(b.dataset.f); m.querySelectorAll('[data-f]').forEach(x => x.classList.toggle('active', x === b)); setSetting('streamFps', fps); updInfo(); });
+  const syncQ = () => { m.querySelectorAll('[data-r]').forEach(x => x.classList.toggle('active', x.dataset.r === res)); m.querySelectorAll('[data-f]').forEach(x => x.classList.toggle('active', Number(x.dataset.f) === fps)); setSetting('streamRes', res); setSetting('streamFps', fps); updInfo(); };
+  // 120 FPS nur mit 1080p: 120 gewählt -> 1080p, 1440p gewählt -> 60 FPS
+  m.querySelector('#q-res').addEventListener('click', e => { const b = e.target.closest('[data-r]'); if (!b) return; res = b.dataset.r; if (!fpsAllowed(res, fps)) fps = 60; syncQ(); });
+  m.querySelector('#q-fps').addEventListener('click', e => { const b = e.target.closest('[data-f]'); if (!b) return; fps = Number(b.dataset.f); if (!fpsAllowed(res, fps)) res = '1080'; syncQ(); });
   m.querySelector('#q-audio').addEventListener('change', e => { audio = e.target.checked; setSetting('streamAudio', audio); });
 
   if (desktop) {

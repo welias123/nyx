@@ -3,7 +3,7 @@ import { auth, sendPasswordResetEmail, sendEmailVerification, reload } from './f
 import { state } from './state.js';
 import { settings, setSetting, DEFAULTS } from './settings-store.js';
 import { RINGTONES, MESSAGE_TONES, previewRingtone, previewMessageTone, applySink } from './sounds.js';
-import { RESOLUTIONS, FPS, qualityOf, nearestFps, uploadNeed } from './call.js';
+import { RESOLUTIONS, FPS, qualityOf, nearestFps, uploadNeed, fpsAllowed } from './call.js';
 import { mediaField, gamePicker, favoritesEditor, profileCardHTML, bindProfileCard, claimUsername, saveProfile, USERNAME_RE, BANNER_COLORS, isUsernameFree } from './profile.js';
 import { el, esc, icon, toast, avatarHTML, copyText, debounce } from './ui.js';
 import { desktop } from './desktop.js';
@@ -372,9 +372,9 @@ const RENDER = {
     root.innerHTML = `<h1>Streaming</h1>
       <p class="muted">Standard-Qualität, wenn du deinen Bildschirm teilst. Du kannst sie auch direkt beim „Live gehen“ ändern.</p>
       <h3>Auflösung</h3>
-      <div class="q-cards" id="s-res">${RESOLUTIONS.map(r => `<button class="q-card ${settings.streamRes === r.key ? 'active' : ''}" data-r="${r.key}"><b>${r.label}</b><small>${r.sub || `${r.w}×${r.h}`}</small></button>`).join('')}</div>
+      <div class="q-cards" id="s-res">${RESOLUTIONS.map(r => `<button class="q-card ${qualityOf().key === r.key ? 'active' : ''}" data-r="${r.key}"><b>${r.label}</b><small>${r.sub || `${r.w}×${r.h}`}</small></button>`).join('')}</div>
       <h3>Bildrate</h3>
-      <div class="q-cards" id="s-fps">${FPS.map(f => `<button class="q-card ${nearestFps(Number(settings.streamFps) || 60) === f ? 'active' : ''}" data-f="${f}"><b>${f} FPS</b><small>${{ 30: 'Spart Internet', 60: 'Flüssig – Standard', 120: 'Sehr flüssig – für Shooter', 240: 'Maximum – braucht viel Upload' }[f]}</small></button>`).join('')}</div>
+      <div class="q-cards" id="s-fps">${FPS.map(f => `<button class="q-card ${qualityOf().fps === f ? 'active' : ''}" data-f="${f}"><b>${f} FPS</b><small>${{ 30: 'Spart Internet', 60: 'Flüssig – Standard', 120: 'Nur 1080p · ca. 15 Mbit/s Upload', 240: 'Maximum – braucht viel Upload' }[f]}</small></button>`).join('')}</div>
       <div class="note" id="s-info"></div>
       ${toggleRow('streamAudio', 'Ton übertragen', 'Spiel- &amp; PC-Sound mitsenden (bei ganzem Bildschirm)')}
       ${toggleRow('showStats', 'Stream-Infos anzeigen', 'Auflösung, FPS und Bitrate unten im Stream')}
@@ -403,8 +403,10 @@ const RENDER = {
     }
     const info = root.querySelector('#s-info');
     const upd = () => { const q = qualityOf(); info.innerHTML = `${icon('zap')}<span>Aktuell: <b>${q.label}${q.sub ? ' (' + q.sub + ')' : ''} · ${q.fps} FPS</b> mit bis zu <b>${(q.br / 1e6).toFixed(0)} Mbit/s</b>. Dafür brauchst du ca. <b>${uploadNeed(q)} Mbit/s Upload</b>.</span>`; };
-    root.querySelector('#s-res').onclick = e => { const b = e.target.closest('[data-r]'); if (!b) return; setSetting('streamRes', b.dataset.r); root.querySelectorAll('[data-r]').forEach(x => x.classList.toggle('active', x === b)); upd(); };
-    root.querySelector('#s-fps').onclick = e => { const b = e.target.closest('[data-f]'); if (!b) return; setSetting('streamFps', Number(b.dataset.f)); root.querySelectorAll('[data-f]').forEach(x => x.classList.toggle('active', x === b)); upd(); };
+    const sync = (r, f) => { setSetting('streamRes', r); setSetting('streamFps', f); root.querySelectorAll('[data-r]').forEach(x => x.classList.toggle('active', x.dataset.r === r)); root.querySelectorAll('[data-f]').forEach(x => x.classList.toggle('active', Number(x.dataset.f) === f)); upd(); };
+    // 120 FPS nur mit 1080p
+    root.querySelector('#s-res').onclick = e => { const b = e.target.closest('[data-r]'); if (!b) return; const r = b.dataset.r, f = qualityOf().fps; sync(r, fpsAllowed(r, f) ? f : 60); };
+    root.querySelector('#s-fps').onclick = e => { const b = e.target.closest('[data-f]'); if (!b) return; const f = Number(b.dataset.f), r = qualityOf().key; sync(fpsAllowed(r, f) ? r : '1080', f); };
     upd();
   },
 
