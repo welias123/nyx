@@ -300,6 +300,9 @@ function checkUpdates(manual = false) {
 }
 
 // ---------- Start ----------
+// Ohne "Electron" im User-Agent – manche Seiten (z. B. Nintendo, Minecraft) blockieren sonst ihre Cover-Bilder
+app.userAgentFallback = app.userAgentFallback.replace(/\s(Electron|nyx)\/\S+/gi, '');
+
 app.whenReady().then(() => {
   registerProtocol();
   setupPermissions();

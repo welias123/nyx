@@ -121,7 +121,7 @@ export function gameTile(name) {
   const cover = gameCover(name);
   const h = hashHue(name);
   return `<div class="game-tile" style="--g1:hsl(${h} 70% 45%);--g2:hsl(${(h + 60) % 360} 80% 30%)">
-    ${cover ? `<img src="${cover}" alt="" loading="lazy" data-hb>` : ''}
+    ${cover ? `<img src="${esc(cover)}" alt="" loading="lazy" data-hb>` : ''}
     <span class="gt-name">${esc(name)}</span></div>`;
 }
 
