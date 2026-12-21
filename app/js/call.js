@@ -22,8 +22,10 @@ const BITRATE = { 720: [3.5, 5, 8, 12], 1080: [6, 9, 14, 20], 1440: [10, 16, 25,
 export const nearestFps = f => FPS.reduce((a, b) => (Math.abs(b - f) < Math.abs(a - f) ? b : a), 60);
 // Kommen kaum Bilder an, gibt es zwei Gründe: Es bewegt sich wirklich nichts (das meldet der Sender mit) – oder die Verbindung hakt.
 // still: true = Sender sagt Standbild, false = Sender sagt Bewegung, undefined = unbekannt
-export const fpsTxt = (fps, mbps, still) => fps > 2 ? `${fps} FPS · ${mbps} Mbit/s`
-  : still === true ? 'Standbild – nichts bewegt sich' : still === false ? '⚠ Bild hakt – Verbindung zu langsam' : 'Standbild oder Verbindung hakt';
+// Steht das Bild still, gibt es nichts Neues zu schicken – dann sind 0,1 Mbit/s normal und das Bild bleibt voll scharf
+export const fpsTxt = (fps, mbps, still) => still === true ? `${fps > 2 ? `${fps} FPS · ` : ''}Bild steht – volle Qualität`
+  : fps > 2 ? `${fps} FPS · ${mbps} Mbit/s`
+  : still === false ? '⚠ Bild hakt – Verbindung zu langsam' : 'Standbild oder Verbindung hakt';
 
 export function qualityOf(resKey = settings.streamRes, fps = settings.streamFps) {
   const r = RESOLUTIONS.find(x => x.key === resKey) || RESOLUTIONS[2];
@@ -276,7 +278,7 @@ export function preferH264(tx) {
 // WebRTC startet normalerweise mit ~0,3 Mbit/s und regelt nur langsam hoch – ein 2K-Stream wäre
 // dann die ersten 10–20 Sekunden matschig. Diese Codec-Hinweise lassen ihn sofort mit hoher Bitrate starten.
 // Untergrenze: Steht das Bild eine Weile still (Menü, Ladebildschirm), soll die Leitung danach nicht bei fast 0 neu anfangen müssen
-const START_KBPS = 12000, MIN_KBPS = 2500, MAX_KBPS = 60000;
+const START_KBPS = 12000, MIN_KBPS = 4000, MAX_KBPS = 60000;
 export function boostSdp(desc) {
   if (!desc?.sdp) return desc;
   const extra = `x-google-start-bitrate=${START_KBPS};x-google-min-bitrate=${MIN_KBPS};x-google-max-bitrate=${MAX_KBPS}`;
@@ -297,10 +299,13 @@ export function boostSdp(desc) {
 // Kommt beim Zuschauer Paketverlust an, ist der Upload voll: Dann die Bitrate etwas unter das stellen, was die Leitung
 // wirklich schafft. So pumpt der Stream nicht ständig zwischen scharf und matschig/ruckelig, und es bleibt Upload
 // zum Zocken übrig. Läuft es wieder sauber, geht es Schritt für Schritt zurück nach oben. Die Auflösung bleibt immer.
-export const newBwGuard = q => ({ q, cap: q.br, good: 0, last: 0, bytes: null, t: 0, sent: null, lost: null, ceil: 0, ceilAt: 0 });
+export const newBwGuard = q => ({ q, cap: q.br, bad: 0, good: 0, last: 0, bytes: null, t: 0, sent: null, lost: null });
 async function setMaxBitrate(sender, br) {
   try { const p = sender.getParameters(); if (!p.encodings?.length) return; p.encodings[0].maxBitrate = br; await sender.setParameters(p); } catch {}
 }
+// Sanfte Upload-Anpassung: Nur wenn die Leitung WIRKLICH voll ist (2 Sekunden am Stück deutlicher Paketverlust),
+// etwas unter das gehen, was gerade durchkommt – so bleibt Upload fürs Spiel. Kurze WLAN-Aussetzer zählen nicht.
+// Nie unter die Hälfte der gewählten Qualität, und nach 3 ruhigen Sekunden sofort wieder hoch (kein Abwärts-Rutschen).
 export async function guardScreenBitrate(sender, q, g) {
   if (!sender?.track || !g || !q) return;
   if (g.q !== q) Object.assign(g, newBwGuard(q));
@@ -317,20 +322,21 @@ export async function guardScreenBitrate(sender, q, g) {
   let loss = 0;
   if (rin && g.lost != null && out.packetsSent > g.sent) loss = Math.max(0, rin.packetsLost - g.lost) / (out.packetsSent - g.sent);
   if (rin) { g.lost = rin.packetsLost; g.sent = out.packetsSent; }
-  // Nur echten Stau zählen: Verlust, während der Stream wirklich viel schickt (bei Standbild ist WLAN-Verlust egal)
-  const busy = rate > g.cap * 0.55 || out.qualityLimitationReason === 'bandwidth';
-  const floor = Math.max(1_500_000, q.br * 0.2);
-  if (loss > 0.03 && busy && rate > 0) {
+  const busy = rate > g.cap * 0.6 || out.qualityLimitationReason === 'bandwidth';
+  const floor = Math.max(3_000_000, q.br * 0.5);
+  if (loss > 0.05 && busy && rate > 0) {
     g.good = 0;
-    g.ceil = g.ceil ? Math.min(g.ceil, rate) : rate; g.ceilAt = now; // hier war die Leitung voll – das merken
-    const target = Math.round(Math.max(floor, Math.min(q.br, rate * (loss > 0.08 ? 0.75 : 0.85))));
-    if (target < g.cap * 0.95 && now - g.last > 2000) { g.cap = target; g.last = now; await setMaxBitrate(sender, target); }
-  } else if (g.cap < q.br && loss < 0.01) {
-    if (g.ceil && now - g.ceilAt > 45000) g.ceil = 0; // nach 45 s ohne Stau wieder vorsichtig nach mehr schauen
-    let next = Math.min(q.br, Math.round(g.cap * 1.25));
-    if (g.ceil) next = Math.min(next, Math.round(g.ceil * 0.9)); // ruhig unter der bekannten Grenze bleiben
-    if (next > g.cap * 1.02 && ++g.good >= 5 && now - g.last > 5000) { g.good = 0; g.last = now; g.cap = next; await setMaxBitrate(sender, g.cap); }
-  } else g.good = 0;
+    if (++g.bad >= 2 && now - g.last > 3000) {
+      g.bad = 0;
+      const target = Math.round(Math.max(floor, Math.min(q.br, rate * 0.9)));
+      if (target < g.cap * 0.95) { g.cap = target; g.last = now; await setMaxBitrate(sender, target); }
+    }
+  } else {
+    g.bad = 0;
+    if (g.cap < q.br && loss < 0.03 && ++g.good >= 3 && now - g.last > 3000) {
+      g.good = 0; g.last = now; g.cap = Math.min(q.br, Math.round(g.cap * 1.25)); await setMaxBitrate(sender, g.cap);
+    }
+  }
 }
 export const guardNote = (g, q) => g && q && g.cap < q.br * 0.95 ? ` · an Upload angepasst (${Math.round(g.cap / 1e6)} Mbit/s)` : '';
 // Zuschauer: kleiner Puffer (~0,12 s) fängt kurze Internet-Schwankungen ab, statt dass das Bild hakt
