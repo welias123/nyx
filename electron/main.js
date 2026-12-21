@@ -34,7 +34,8 @@ app.on('second-instance', (e, argv) => { showWindow(); deliverLink(parseDeepLink
 pendingLink = parseDeepLink(process.argv);
 if (app.isPackaged) app.setAsDefaultProtocolClient('nyx');
 
-app.setAppUserModelId('app.nyx.desktop');
+// Test-/Entwickler-Starts bekommen eine eigene ID, damit Windows sich nie das Electron-Icon für Nyx merkt
+app.setAppUserModelId(app.isPackaged ? 'app.nyx.desktop' : 'app.nyx.desktop.dev');
 // Für flüssiges Streaming: kein Drosseln, wenn das Fenster im Hintergrund ist
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
 app.commandLine.appendSwitch('disable-background-timer-throttling');
