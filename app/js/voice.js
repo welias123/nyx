@@ -82,10 +82,12 @@ export async function joinVoice(sid, cid, opts = {}) {
   const v = V;
   buildStage();
   try {
-    await onDisconnect(v.myRef).remove();
-    await set(v.myRef, entry());
+    // Ohne Verbindung zur Echtzeit-Datenbank würde das hier ewig warten – lieber klar Bescheid geben
+    const slow = new Promise((_, no) => setTimeout(() => no(new Error('Keine Verbindung zum Echtzeit-Server. Prüf dein Internet (oder Firewall/VPN) und versuch es gleich nochmal.')), 10000));
+    await Promise.race([(async () => { await onDisconnect(v.myRef).remove(); await set(v.myRef, entry()); })(), slow]);
   } catch (e) {
-    toast(`Beitreten fehlgeschlagen: ${e.message}`, 'error');
+    toast(`Beitreten fehlgeschlagen: ${e.message}`, 'error', 8000);
+    onDisconnect(v.myRef).cancel().catch(() => {}); remove(v.myRef).catch(() => {});
     V = null; cleanupMedia(v); return false;
   }
   if (V !== v) return false;

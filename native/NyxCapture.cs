@@ -49,6 +49,48 @@ namespace Nyx
         [DllImport("dxgi.dll")] static extern int CreateDXGIFactory1(ref Guid iid, out IntPtr f);
         [DllImport("d3d11.dll")] static extern int D3D11CreateDevice(IntPtr adapter, int driverType, IntPtr sw, uint flags, IntPtr levels, uint nLevels, uint sdk, out IntPtr dev, out int level, out IntPtr ctx);
         [DllImport("winmm.dll")] static extern uint timeBeginPeriod(uint ms);
+        [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+        [DllImport("kernel32.dll")] static extern bool SetPriorityClass(IntPtr h, uint cls);
+        [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+        [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+        [DllImport("gdi32.dll")] static extern int D3DKMTSetProcessSchedulingPriorityClass(IntPtr h, int cls);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int IntFn(IntPtr s, int v);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate void FlushFn(IntPtr s);
+        static readonly Guid IID_DxgiDevice = new Guid("54ec77fa-1377-44e6-8c32-88fd5f44c84c");
+
+        // ---------- Vorrang beim Zocken ----------
+        // Spiele lasten Grafikkarte und Prozessor voll aus. Damit der Stream nicht hinten anstehen muss,
+        // bekommen die Aufnahme und der Nyx-Grafikprozess (kodiert das Video) Vorrang – wie bei OBS.
+        // Beim Beenden wird der Nyx-Grafikprozess wieder auf normal gesetzt.
+        static readonly System.Collections.Generic.List<IntPtr> boosted = new System.Collections.Generic.List<IntPtr>();
+        static readonly object prioLock = new object();
+        static bool restored;
+        static string Boost(string pidList)
+        {
+            string log = "";
+            SetPriorityClass(GetCurrentProcess(), 0x80);
+            Thread.CurrentThread.Priority = ThreadPriority.Highest;
+            log += "selbst=" + D3DKMTSetProcessSchedulingPriorityClass(GetCurrentProcess(), 4).ToString("X");
+            foreach (string p in pidList.Split(','))
+            {
+                int pid; if (!int.TryParse(p, out pid) || pid <= 0) continue;
+                IntPtr h = OpenProcess(0x0200 | 0x0400 | 0x1000, false, pid);
+                if (h == IntPtr.Zero) { log += " " + pid + "=kein-Zugriff"; continue; }
+                int st = D3DKMTSetProcessSchedulingPriorityClass(h, 4);
+                log += " " + pid + "=" + st.ToString("X");
+                if (st >= 0) { lock (prioLock) boosted.Add(h); } else CloseHandle(h);
+            }
+            return log;
+        }
+        static void Restore()
+        {
+            lock (prioLock)
+            {
+                if (restored) return; restored = true;
+                foreach (IntPtr h in boosted) { D3DKMTSetProcessSchedulingPriorityClass(h, 2); CloseHandle(h); }
+                boosted.Clear();
+            }
+        }
 
         static readonly Guid IID_Factory1 = new Guid("770aae78-f26f-4dba-a829-253c83d1b387");
         static readonly Guid IID_Output1 = new Guid("00cddea8-939b-4b83-a340-a685226666cc");
@@ -79,9 +121,10 @@ namespace Nyx
             int wantH = int.Parse(args[3]), fps = Math.Max(1, Math.Min(360, int.Parse(args[4])));
             bool drawCursor = args[5] == "1";
 
-            new Thread(() => { try { var s = Console.OpenStandardInput(); var b = new byte[64]; while (s.Read(b, 0, b.Length) > 0) { } } catch { } Environment.Exit(0); }) { IsBackground = true }.Start();
-            new Thread(() => { try { Process.GetProcessById(pid).WaitForExit(); } catch { } Environment.Exit(0); }) { IsBackground = true }.Start();
+            new Thread(() => { try { var s = Console.OpenStandardInput(); var b = new byte[64]; while (s.Read(b, 0, b.Length) > 0) { } } catch { } Restore(); Environment.Exit(0); }) { IsBackground = true }.Start();
+            new Thread(() => { try { Process.GetProcessById(pid).WaitForExit(); } catch { } Restore(); Environment.Exit(0); }) { IsBackground = true }.Start();
             timeBeginPeriod(1);
+            string prio = Boost(args.Length > 6 ? args[6] : "");
 
             // ---------- Bildschirm finden ----------
             Guid fid = IID_Factory1; IntPtr factory; Check(CreateDXGIFactory1(ref fid, out factory), "DXGI");
@@ -104,6 +147,8 @@ namespace Nyx
             if (rot > 1) Fail("gedrehter Bildschirm");
 
             int lvl; Check(D3D11CreateDevice(adapter, 0, IntPtr.Zero, 0x20 | 0x800, IntPtr.Zero, 0, 7, out device, out lvl, out context), "D3D11");
+            IntPtr dxgiDev = QI(device, IID_DxgiDevice);
+            if (dxgiDev != IntPtr.Zero) { prio += " gpuThread=" + Fn<IntFn>(dxgiDev, 10)(dxgiDev, 7).ToString("X"); Rel(dxgiDev); }
             output1 = QI(output, IID_Output1); if (output1 == IntPtr.Zero) Fail("IDXGIOutput1");
             dupl = Duplicate(); if (dupl == IntPtr.Zero) Fail("Desktop Duplication nicht möglich");
             IntPtr ddesc = Mem(36); Fn<PtrFn>(dupl, 7)(dupl, ddesc);
@@ -116,10 +161,14 @@ namespace Nyx
 
             // ---------- Texturen & Video-Prozessor ----------
             var createTex = Fn<CreateTexFn>(device, 5);
-            IntPtr inTex, outTex, stage;
+            IntPtr inTex, outTex;
             Check(createTex(device, U32s(sw, sh, 1, 1, 87, 1, 0, 0, 0x20 | 0x8, 0, 0), IntPtr.Zero, out inTex), "Textur ein");
             Check(createTex(device, U32s(tw, th, 1, 1, 103, 1, 0, 0, 0x20, 0, 0), IntPtr.Zero, out outTex), "Textur NV12");
-            Check(createTex(device, U32s(tw, th, 1, 1, 103, 1, 0, 3, 0, 0x20000, 0), IntPtr.Zero, out stage), "Textur Staging");
+            // Mehrere Abhol-Texturen: die Grafikkarte arbeitet am nächsten Bild, während wir das fertige abholen.
+            // So wartet die Aufnahme nie auf die Grafikkarte (wichtig, wenn ein Spiel sie voll auslastet).
+            const int RING = 3; IntPtr[] stages = new IntPtr[RING];
+            for (int i = 0; i < RING; i++) Check(createTex(device, U32s(tw, th, 1, 1, 103, 1, 0, 3, 0, 0x20000, 0), IntPtr.Zero, out stages[i]), "Textur Staging");
+            int ringHead = 0, ringTail = 0, inFlight = 0;
 
             IntPtr vdev = QI(device, IID_VideoDevice), vctx = QI(context, IID_VideoContext);
             if (vdev == IntPtr.Zero || vctx == IntPtr.Zero) Fail("Video-Prozessor fehlt");
@@ -135,7 +184,8 @@ namespace Nyx
 
             var acquire = Fn<AcqFn>(dupl, 8); var release = Fn<VoidHrFn>(dupl, 14); var shape = Fn<ShapeFn>(dupl, 11);
             var copy = Fn<CopyFn>(context, 47); var map = Fn<MapFn>(context, 14); var unmap = Fn<UnmapFn>(context, 15);
-            var blt = Fn<BltFn>(vctx, 53);
+            var blt = Fn<BltFn>(vctx, 53); var flush = Fn<FlushFn>(context, 111);
+            const int STILL_DRAWING = unchecked((int)0x887A000A), DO_NOT_WAIT = 0x100000;
 
             int frameBytes = tw * th * 3 / 2;
             byte[] clean = new byte[frameBytes], outBuf = new byte[16 + frameBytes], rep = new byte[16];
@@ -146,6 +196,7 @@ namespace Nyx
             bool haveFrame = false, dirty = false, curMoved = false;
 
             var stdout = Console.OpenStandardOutput();
+            Console.Error.WriteLine("PRIO " + prio);
             Console.Error.WriteLine("OK " + tw + " " + th + " " + hz); Console.Error.Flush();
 
             var sw0 = Stopwatch.StartNew(); double interval = 1000.0 / fps, next = 0;
@@ -196,26 +247,33 @@ namespace Nyx
                 if (now < next) continue;
                 next += interval; if (next < now - interval) next = now + interval;
 
-                if (dirty)
+                if (dirty && inFlight < RING)
                 {
                     dirty = false;
                     if (blt(vctx, vp, outView, 0, 1, streams) >= 0)
                     {
-                        copy(context, stage, outTex);
-                        if (map(context, stage, 0, 1, 0, mapped) >= 0)
-                        {
-                            IntPtr pData = Marshal.ReadIntPtr(mapped, 0); int pitch = Marshal.ReadInt32(mapped, 8);
-                            if (pitch == tw) Marshal.Copy(pData, clean, 0, frameBytes);
-                            else
-                            {
-                                for (int r = 0; r < th; r++) Marshal.Copy(pData + r * pitch, clean, r * tw, tw);
-                                IntPtr uv = pData + pitch * th; int o = tw * th;
-                                for (int r = 0; r < th / 2; r++) Marshal.Copy(uv + r * pitch, clean, o + r * tw, tw);
-                            }
-                            unmap(context, stage, 0);
-                            haveFrame = true; curMoved = true;
-                        }
+                        copy(context, stages[ringHead], outTex); ringHead = (ringHead + 1) % RING; inFlight++;
+                        flush(context);
                     }
+                }
+                // fertige Bilder abholen – ohne auf die Grafikkarte zu warten
+                while (inFlight > 0)
+                {
+                    IntPtr st = stages[ringTail];
+                    int mh = map(context, st, 0, 1, DO_NOT_WAIT, mapped);
+                    if (mh == STILL_DRAWING) break;
+                    ringTail = (ringTail + 1) % RING; inFlight--;
+                    if (mh < 0) continue;
+                    IntPtr pData = Marshal.ReadIntPtr(mapped, 0); int pitch = Marshal.ReadInt32(mapped, 8);
+                    if (pitch == tw) Marshal.Copy(pData, clean, 0, frameBytes);
+                    else
+                    {
+                        for (int r = 0; r < th; r++) Marshal.Copy(pData + r * pitch, clean, r * tw, tw);
+                        IntPtr uv = pData + pitch * th; int o = tw * th;
+                        for (int r = 0; r < th / 2; r++) Marshal.Copy(uv + r * pitch, clean, o + r * tw, tw);
+                    }
+                    unmap(context, st, 0);
+                    haveFrame = true; curMoved = true;
                 }
                 if (!haveFrame) continue;
                 try
@@ -230,7 +288,7 @@ namespace Nyx
                     else stdout.Write(rep, 0, 16);
                     stdout.Flush();
                 }
-                catch { return 0; }
+                catch { Restore(); return 0; }
             }
         }
 

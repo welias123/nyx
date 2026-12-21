@@ -5,6 +5,7 @@ import { toast } from './ui.js';
 
 let myUid = null;
 let connUnsub = null;
+let selfUnsub = null, lastFix = 0;
 const watchers = new Map();
 let idleTimer = null;
 let autoIdle = false;
@@ -40,6 +41,15 @@ export function startPresence(uid) {
     if (snap.val() !== true) return;
     onDisconnect(myRef).set({ state: 'offline', last: rtdbTs() }).then(publish).catch(() => {});
   });
+  // Ein altes Nyx (z. B. vor einem Update oder nach einem Absturz) meldet sich bei der Datenbank manchmal erst
+  // nach bis zu einer Minute ab – und setzt uns dabei auf "offline", obwohl wir längst wieder online sind.
+  // Deshalb den eigenen Status beobachten und sofort korrigieren.
+  selfUnsub = onValue(myRef, s => {
+    if (myUid !== uid || s.val()?.state !== 'offline' || publicState() === 'offline') return;
+    if (Date.now() - lastFix < 2000) return;
+    lastFix = Date.now();
+    publish();
+  }, () => {});
   ACT_EVENTS.forEach(e => addEventListener(e, activity, { passive: true }));
   activity();
 }
@@ -47,6 +57,7 @@ export function startPresence(uid) {
 export async function stopPresence() {
   ACT_EVENTS.forEach(e => removeEventListener(e, activity));
   clearTimeout(idleTimer);
+  selfUnsub?.(); selfUnsub = null;
   if (rtdb && myUid) {
     try { await set(ref(rtdb, `status/${myUid}`), { state: 'offline', last: rtdbTs() }); } catch {}
   }

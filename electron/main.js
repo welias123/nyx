@@ -4,6 +4,7 @@ const {
   Tray, Menu, nativeImage, shell, globalShortcut, Notification,
 } = require('electron');
 const path = require('path');
+const os = require('os');
 const fs = require('fs');
 const { spawn } = require('child_process');
 const http = require('http');
@@ -165,21 +166,31 @@ function setupPermissions() {
 // Die fertigen Bilder gehen über einen lokalen Mini-Server (nur 127.0.0.1, geheimer Link) an Nyx.
 let gpuCap = null;
 const helperExe = name => app.isPackaged ? path.join(process.resourcesPath, name) : path.join(__dirname, '..', 'native', name);
+// Während gestreamt wird: Nyx (Hauptprozess, Fenster, Grafikprozess) bekommt beim Prozessor Vorrang vor
+// dem Spiel. Danach wieder normal. Den Vorrang auf der Grafikkarte setzt NyxCapture.exe (und nimmt ihn zurück).
+const nyxPids = wc => [process.pid, wc?.getOSProcessId?.(), ...app.getAppMetrics().filter(m => m.type === 'GPU').map(m => m.pid)].filter(p => p > 0);
+let boostedPids = [];
+function setNyxPriority(pids, on) {
+  for (const p of pids) { try { os.setPriority(p, on ? os.constants.priority.PRIORITY_ABOVE_NORMAL : os.constants.priority.PRIORITY_NORMAL); } catch {} }
+}
 function stopGpuCap() {
   const g = gpuCap; gpuCap = null;
   if (!g) return;
-  try { g.cp.stdin.end(); } catch {}
-  try { g.cp.kill(); } catch {}
+  setNyxPriority(boostedPids, false); boostedPids = [];
+  try { g.cp.stdin.end(); } catch {} // NyxCapture setzt dann den Grafik-Vorrang zurück und beendet sich
+  const t = setTimeout(() => { try { g.cp.kill(); } catch {} }, 1500);
+  g.cp.once('exit', () => clearTimeout(t));
   try { g.server.close(); } catch {}
 }
-function startGpuCap(o) {
+function startGpuCap(o, wc) {
   stopGpuCap();
   const exe = helperExe('NyxCapture.exe');
   if (!fs.existsSync(exe)) return Promise.resolve({ error: 'NyxCapture.exe fehlt' });
   return new Promise(resolve => {
     let done = false, err = '';
     const finish = v => { if (!done) { done = true; resolve(v); } };
-    const cp = spawn(exe, [String(process.pid), String(Math.round(o.x)), String(Math.round(o.y)), String(o.h | 0), String(o.fps | 0), o.cursor === false ? '0' : '1'], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    const gpuPids = app.getAppMetrics().filter(m => m.type === 'GPU').map(m => m.pid);
+    const cp = spawn(exe, [String(process.pid), String(Math.round(o.x)), String(Math.round(o.y)), String(o.h | 0), String(o.fps | 0), o.cursor === false ? '0' : '1', gpuPids.join(',') || '0'], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     const token = crypto.randomBytes(16).toString('hex');
     const server = http.createServer((req, res) => {
       if (req.url !== '/' + token || gpuCap?.cp !== cp || gpuCap.taken) { res.writeHead(404); res.end(); return; }
@@ -192,7 +203,10 @@ function startGpuCap(o) {
     cp.stderr.on('data', d => {
       err += d;
       const m = /OK (\d+) (\d+) (\d+)/.exec(err);
-      if (m && !done) server.listen(0, '127.0.0.1', () => finish({ url: `http://127.0.0.1:${server.address().port}/${token}`, w: +m[1], h: +m[2], hz: +m[3] }));
+      if (m && !done) server.listen(0, '127.0.0.1', () => {
+        if (gpuCap?.cp === cp) { boostedPids = nyxPids(wc); setNyxPriority(boostedPids, true); }
+        finish({ url: `http://127.0.0.1:${server.address().port}/${token}`, w: +m[1], h: +m[2], hz: +m[3], prio: (/PRIO (.*)/.exec(err) || [])[1] || '' });
+      });
       else if (/FEHLER/.test(err)) finish({ error: err.trim() });
     });
     cp.on('error', e => { finish({ error: String(e) }); if (gpuCap?.cp === cp) stopGpuCap(); });
@@ -236,7 +250,7 @@ function startSysAudio(wc) {
 
 function setupIpc() {
   ipcMain.handle('sysaudio:start', e => startSysAudio(e.sender));
-  ipcMain.handle('gpucap:start', (e, o) => startGpuCap(o || {}));
+  ipcMain.handle('gpucap:start', (e, o) => startGpuCap(o || {}, e.sender));
   ipcMain.on('gpucap:stop', () => stopGpuCap());
   ipcMain.on('activity:start', e => { const wc = e.sender; activity.start(g => { if (!wc.isDestroyed()) wc.send('activity:changed', g); }); });
   ipcMain.on('activity:stop', () => activity.stop());
