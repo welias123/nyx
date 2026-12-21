@@ -1,5 +1,5 @@
 // Spiel-Aktivität: erkennt, welches Spiel gerade läuft (Prozessliste + Steam/Epic-Daten)
-const { execFile } = require('child_process');
+const { execFile, spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 
@@ -123,16 +123,60 @@ function identify(p) {
 }
 
 // Prozesse mit sichtbarem Fenster (Name | Pfad | Fenstertitel)
+// Normalerweise über NyxProcs.exe: läuft dauerhaft und braucht pro Suchlauf nur ein paar Millisekunden.
+// (Vorher wurde alle 20 s ein ganzes PowerShell gestartet – ~0,7 s Prozessorzeit, das ließ Spiel und Stream ruckeln.)
+let helper = null;
+function helperPath() {
+  try {
+    const { app } = require('electron');
+    const p = app?.isPackaged ? path.join(process.resourcesPath, 'NyxProcs.exe') : path.join(__dirname, '..', 'native', 'NyxProcs.exe');
+    return fs.existsSync(p) ? p : null;
+  } catch { return null; }
+}
+function scanWithHelper() {
+  const exe = helperPath();
+  if (!exe) return Promise.resolve(null);
+  if (!helper) {
+    const cp = spawn(exe, [String(process.pid)], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+    helper = { cp, buf: '', wait: null };
+    cp.stdout.setEncoding('utf8');
+    cp.stdout.on('data', d => {
+      const h = helper; if (!h || h.cp !== cp) return;
+      h.buf += d;
+      for (;;) {
+        const m = /(^|\n)END\r?\n/.exec(h.buf);
+        if (!m) break;
+        const text = h.buf.slice(0, m.index);
+        h.buf = h.buf.slice(m.index + m[0].length);
+        const w = h.wait; h.wait = null; w?.(text);
+      }
+    });
+    const gone = () => { if (helper?.cp === cp) { helper.wait?.(null); helper = null; } };
+    cp.on('exit', gone); cp.on('error', gone);
+  }
+  const h = helper;
+  return new Promise(resolve => {
+    const t = setTimeout(() => { if (h.wait) { h.wait = null; resolve(null); } }, 5000);
+    h.wait = text => { clearTimeout(t); resolve(text); };
+    try { h.cp.stdin.write('scan\n'); } catch { clearTimeout(t); h.wait = null; resolve(null); }
+  });
+}
+function stopHelper() { const h = helper; helper = null; if (h) { try { h.cp.stdin.end(); } catch {} setTimeout(() => { try { h.cp.kill(); } catch {} }, 1000); } }
+const parseLines = out => String(out || '').split(/\r?\n/).filter(Boolean).map(l => {
+  const [name, p, ...t] = l.split('|');
+  return { name, path: p, title: t.join('|') };
+});
+
+// Ersatzweg, falls NyxProcs.exe fehlt
 const PS = "$ErrorActionPreference='SilentlyContinue';[Console]::OutputEncoding=[Text.Encoding]::UTF8;Get-Process | ?{$_.MainWindowHandle -ne 0} | %{$_.ProcessName+'|'+$_.Path+'|'+$_.MainWindowTitle}";
-function listProcesses() {
+async function listProcesses() {
+  const viaHelper = await scanWithHelper();
+  if (viaHelper != null) return parseLines(viaHelper);
   return new Promise(resolve => {
     execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', PS],
       { windowsHide: true, timeout: 15000, maxBuffer: 4 * 1024 * 1024 }, (err, out) => {
         if (err && !out) return resolve(null);
-        resolve(String(out || '').split(/\r?\n/).filter(Boolean).map(l => {
-          const [name, p, ...t] = l.split('|');
-          return { name, path: p, title: t.join('|') };
-        }));
+        resolve(parseLines(out));
       });
   });
 }
@@ -163,6 +207,6 @@ function start(send) {
   timer = setInterval(tick, 20000);
   tick();
 }
-function stop() { clearInterval(timer); timer = null; current = null; }
+function stop() { clearInterval(timer); timer = null; current = null; stopHelper(); }
 
 module.exports = { start, stop, get: () => current, identify, detect };

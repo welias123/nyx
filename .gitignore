@@ -7,3 +7,4 @@ build/
 website/download/
 native/NyxAudio.exe
 native/NyxCapture.exe
+native/NyxProcs.exe
