@@ -8,7 +8,7 @@ import { settings, onSetting } from './settings-store.js';
 import { callState, getMic, level, micShouldBeOn, setEncoding, preferH264, boostSdp, openStreamPicker, inCall, hangupIfAny, toggleMute, toggleDeaf } from './call.js';
 import { can, profileOf, nameIn, ensureProfile, openVoiceChannel } from './servers.js';
 import * as snd from './sounds.js';
-import { $, el, esc, icon, toast, avatarHTML, fmtDuration } from './ui.js';
+import { $, el, esc, icon, toast, avatarHTML, fmtDuration, volumeMenu } from './ui.js';
 
 const me = () => state.user?.uid;
 const KINDS = ['audio', 'cam', 'screen', 'screenAudio'];
@@ -474,6 +474,16 @@ function buildStage() {
     if (e.target.closest('[data-tfs]')) toggleFs(e.target.closest('.tile'));
     const av = e.target.closest('[data-prof]')?.dataset.prof;
     if (av && V) (await import('./servers.js')).openMemberProfile(V.sid, av);
+  });
+  V.stageEl.addEventListener('contextmenu', e => {
+    const t = e.target.closest('[data-vuser-tile]');
+    const uid = t?.dataset.vuserTile;
+    if (!uid || uid === state.me?.uid) return;
+    const name = t.querySelector('.tile-name span')?.textContent || '?';
+    volumeMenu(e, { uid, name, onChange: pct => {
+      const r = t.querySelector('[data-uvol]'); if (r) r.value = pct;
+      applyOutput();
+    } });
   });
   V.stageEl.addEventListener('dblclick', e => { const t = e.target.closest('.screen-tile'); if (t) toggleFs(t); });
   V.stageEl.addEventListener('input', e => {

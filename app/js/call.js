@@ -5,7 +5,7 @@ import { state, emit } from './state.js';
 import { settings, setSetting, onSetting } from './settings-store.js';
 import { sendCallLog } from './chat.js';
 import * as snd from './sounds.js';
-import { $, el, esc, icon, toast, avatarHTML, openModal, fmtDuration, toMs } from './ui.js';
+import { $, el, esc, icon, toast, avatarHTML, openModal, fmtDuration, toMs, userVolPct, setUserVolPct, volumeMenu } from './ui.js';
 import { desktop } from './desktop.js';
 import { inVoice, leaveVoice, renderVoiceRoomPanel } from './voice.js';
 
@@ -144,7 +144,7 @@ function newCall({ id, ref, role, peer, mic, video }) {
     remote: {}, remoteState: { mic: true, deaf: false, cam: false, screen: false },
     status: role === 'caller' ? 'ringing' : 'connecting',
     startedAt: null, unsubs: [], timers: [], candQueue: [], remoteCandQueue: [], docReady: role === 'callee',
-    peerVol: 1, streamVol: 1, stats: {},
+    peerVol: userVolPct(peer) / 100, streamVol: 1, stats: {},
     audioEl: Object.assign(document.createElement('audio'), { autoplay: true }),
     screenAudioEl: Object.assign(document.createElement('audio'), { autoplay: true }),
   };
@@ -714,7 +714,7 @@ function buildStage() {
         <video autoplay playsinline></video>
         <div class="tile-av">${avatarHTML(peer, 84)}</div>
         <div class="tile-name"><span>${esc(peer.displayName)}</span><i class="mic-off">${icon('micOff')}</i></div>
-        <div class="tile-tools"><label class="vol" title="Lautstärke">${icon('volume')}<input type="range" min="0" max="100" value="100" data-c="pvol"></label></div>
+        <div class="tile-tools"><label class="vol" title="Lautstärke">${icon('volume')}<input type="range" min="0" max="100" value="${Math.round(C.peerVol * 100)}" data-c="pvol"></label></div>
       </div>
       <div class="tile user-tile" data-tile="me">
         <video autoplay playsinline muted class="mirror"></video>
@@ -741,9 +741,20 @@ function buildStage() {
     if (c === 'fs') toggleFs(C.stageEl);
     if (c === 'tile-fs') toggleFs(e.target.closest('.tile'));
   });
+  C.stageEl.addEventListener('contextmenu', e => {
+    const t = e.target.closest('[data-tile="peer"], [data-tile="peer-screen"]');
+    if (!t || !C) return;
+    const peer = state.friends.get(C.peer) || { displayName: '?' };
+    volumeMenu(e, { uid: C.peer, name: peer.displayName, onChange: pct => {
+      if (!C) return;
+      C.peerVol = pct / 100;
+      const r = C.stageEl.querySelector('[data-c="pvol"]'); if (r) r.value = pct;
+      applyOutput();
+    } });
+  });
   C.stageEl.addEventListener('dblclick', e => { const t = e.target.closest('.screen-tile'); if (t) toggleFs(t); });
   C.stageEl.addEventListener('input', e => {
-    if (e.target.dataset.c === 'pvol') C.peerVol = e.target.value / 100;
+    if (e.target.dataset.c === 'pvol') { C.peerVol = e.target.value / 100; setUserVolPct(C.peer, Number(e.target.value)); }
     if (e.target.dataset.c === 'svol') C.streamVol = e.target.value / 100;
     applyOutput();
   });

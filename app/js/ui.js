@@ -265,3 +265,24 @@ export async function copyText(text) {
   try { await navigator.clipboard.writeText(text); toast('Kopiert!', 'success', 1800); }
   catch { toast('Kopieren nicht möglich', 'error'); }
 }
+
+// ---------- Lautstärke pro Person (wird pro Freund gespeichert, gilt in Anrufen und Sprachkanälen) ----------
+export const userVolPct = uid => Math.max(0, Math.min(100, Number(localStorage.getItem(`nyx.uvol.${uid}`) ?? 100)));
+export function setUserVolPct(uid, pct) { localStorage.setItem(`nyx.uvol.${uid}`, String(pct)); }
+
+// Rechtsklick-Menü mit Regler. evt = das contextmenu-Event (Menü erscheint an der Maus)
+export function volumeMenu(evt, { uid, name, onChange }) {
+  evt.preventDefault();
+  const at = { getBoundingClientRect: () => new DOMRect(evt.clientX, evt.clientY, 0, 0), contains: () => false };
+  const v = userVolPct(uid);
+  const { el: p } = popover(at, `<div class="uvol-pop">
+      <div class="uvol-head">${icon('volume')}<b>Lautstärke von ${esc(name)}</b></div>
+      <div class="uvol-row"><input type="range" min="0" max="100" step="1" value="${v}"><span class="uvol-val">${v}%</span></div>
+      <button class="btn ghost sm" type="button" data-uvol-reset>Zurücksetzen</button>
+    </div>`, { side: 'bottom', cls: 'uvol' });
+  const range = p.querySelector('input'), val = p.querySelector('.uvol-val');
+  const apply = pct => { setUserVolPct(uid, pct); range.value = pct; val.textContent = `${pct}%`; range.style.setProperty('--p', `${pct}%`); onChange?.(pct); };
+  range.style.setProperty('--p', `${v}%`);
+  range.addEventListener('input', () => apply(Number(range.value)));
+  p.querySelector('[data-uvol-reset]').addEventListener('click', () => apply(100));
+}
