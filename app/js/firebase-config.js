@@ -30,7 +30,7 @@ export const iceServers = [
 //  Leer lassen = Nyx schickt die Standard-Mail von Firebase.
 // ============================================================
 export const welcomeMail = {
-  serviceId: "",   // z. B. "service_abc1234"
-  templateId: "",  // z. B. "template_xyz5678"
-  publicKey: "",   // EmailJS → Account → General → Public Key
+  serviceId: "service_kydf7oa",   // z. B. "service_abc1234"
+  templateId: "template_nmd02sf",  // z. B. "template_xyz5678"
+  publicKey: "Jm34XzdTqep7pjXXD",   // EmailJS → Account → General → Public Key
 };
