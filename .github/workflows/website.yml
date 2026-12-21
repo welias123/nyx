@@ -1,5 +1,8 @@
 # Veröffentlicht die Download-Website (Ordner "website") auf GitHub Pages:
 # https://welias123.github.io/nyx/
+# Die neueste NyxSetup.exe wird dabei mit auf die Website gelegt
+# (https://welias123.github.io/nyx/download/NyxSetup.exe), damit der
+# Download direkt von der Website kommt.
 # Einmalig nötig: Repository → Settings → Pages → Source: "GitHub Actions"
 name: Website veröffentlichen
 
@@ -26,6 +29,22 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Neueste NyxSetup.exe auf die Website legen
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p website/download
+          if gh release download --repo "$GITHUB_REPOSITORY" --pattern NyxSetup.exe --dir website/download; then
+            SIZE=$(stat -c %s website/download/NyxSetup.exe)
+            gh release view --repo "$GITHUB_REPOSITORY" --json tagName,publishedAt \
+              --jq "{version: (.tagName | ltrimstr(\"v\")), date: .publishedAt, size: $SIZE}" \
+              > website/download/version.json
+            cat website/download/version.json
+          else
+            echo "Noch kein Release mit NyxSetup.exe gefunden."
+          fi
+
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:

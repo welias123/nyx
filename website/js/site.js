@@ -1,7 +1,7 @@
 // =========================================================
 //  Nyx Website – gemeinsames Script (Startseite + Einladungsseite)
 // =========================================================
-import { ASSET_NAME, DOWNLOAD_URL, RELEASES_URL, REPO_URL, API_LATEST } from './config.js';
+import { ASSET_NAME, DOWNLOAD_URL, VERSION_URL, FALLBACK_DOWNLOAD_URL, RELEASES_URL, REPO_URL } from './config.js';
 import { initFx } from './fx.js';
 
 window.nyxReady = true;
@@ -13,47 +13,29 @@ const finePointer = matchMedia('(hover: hover) and (pointer: fine)').matches;
 
 // ---------- Links aus der Config ----------
 function wireLinks() {
-  $$('[data-download]').forEach(a => { a.href = DOWNLOAD_URL; });
+  $$('[data-download]').forEach(a => { a.href = DOWNLOAD_URL; a.setAttribute('download', ASSET_NAME); });
   $$('[data-repo-link]').forEach(a => { a.href = REPO_URL; });
   $$('[data-releases-link]').forEach(a => { a.href = RELEASES_URL; });
   $$('[data-year]').forEach(el => { el.textContent = String(new Date().getFullYear()); });
 }
 
-// ---------- Neueste Version von GitHub ----------
-const CACHE_KEY = 'nyx:release:v1';
-const CACHE_MS = 10 * 60 * 1000;
-
+// ---------- Neueste Version (liegt direkt auf dieser Website) ----------
 async function fetchRelease() {
-  try {
-    const c = JSON.parse(sessionStorage.getItem(CACHE_KEY) || 'null');
-    if (c && Date.now() - c.t < CACHE_MS) return c.v;
-  } catch { /* kein Storage – egal */ }
-
-  let v = null;
   try {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 6000);
-    const res = await fetch(API_LATEST, { headers: { Accept: 'application/vnd.github+json' }, signal: ctrl.signal });
+    const res = await fetch(VERSION_URL, { cache: 'no-cache', signal: ctrl.signal });
     clearTimeout(timer);
-    if (res.ok) {
-      const j = await res.json();
-      const asset = Array.isArray(j.assets) ? j.assets.find(a => a && a.name === ASSET_NAME) : null;
-      const page = typeof j.html_url === 'string' && j.html_url.startsWith('https://github.com/') ? j.html_url : RELEASES_URL;
-      v = {
-        version: String(j.tag_name || j.name || '').replace(/^v/i, '').trim().slice(0, 32),
-        size: asset && Number(asset.size) > 0 ? Number(asset.size) : 0,
-        hasAsset: !!asset,
-        page,
-        date: typeof j.published_at === 'string' ? j.published_at : '',
-      };
-    } else if (res.status !== 404) {
-      return null; // z. B. Rate-Limit: nicht cachen, einfach Standardtext lassen
-    }
+    if (!res.ok) return { missing: true };
+    const j = await res.json();
+    return {
+      version: String(j.version || '').replace(/^v/i, '').trim().slice(0, 32),
+      size: Number(j.size) > 0 ? Number(j.size) : 0,
+      date: typeof j.date === 'string' ? j.date : '',
+    };
   } catch {
-    return null; // offline / blockiert – Standardtext bleibt stehen
+    return null; // offline – Standardtext bleibt stehen
   }
-  try { sessionStorage.setItem(CACHE_KEY, JSON.stringify({ t: Date.now(), v })); } catch { /* egal */ }
-  return v;
 }
 
 function fmtSize(bytes) {
@@ -62,6 +44,8 @@ function fmtSize(bytes) {
 }
 
 function renderRelease(v) {
+  // Datei liegt (noch) nicht auf der Website → Notlösung, damit der Knopf nie ins Leere führt
+  if (v && v.missing) { $$('[data-download]').forEach(a => { a.href = FALLBACK_DOWNLOAD_URL; a.removeAttribute('download'); }); return; }
   if (!v || !v.version) return;
   const parts = [`Version ${v.version}`];
   if (v.size) parts.push(fmtSize(v.size));
@@ -75,8 +59,6 @@ function renderRelease(v) {
       $$('[data-release-date]').forEach(el => { el.textContent = `Zuletzt aktualisiert am ${nice}`; el.hidden = false; });
     }
   }
-  // Release existiert, aber ohne NyxSetup.exe → lieber auf die Release-Seite statt ins Leere
-  if (!v.hasAsset) $$('[data-download]').forEach(a => { a.href = v.page; });
 }
 
 // ---------- Scroll-Animationen ----------
