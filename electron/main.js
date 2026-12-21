@@ -358,8 +358,7 @@ function setupIpc() {
   ipcMain.handle('update:check', () => checkUpdates(true));
   ipcMain.on('update:install', () => {
     quitting = true;
-    // still installieren (kein Installer-Fenster) und Nyx danach von selbst wieder starten
-    try { require('electron-updater').autoUpdater.quitAndInstall(true, true); } catch { app.quit(); }
+    try { require('electron-updater').autoUpdater.quitAndInstall(); } catch { app.quit(); }
   });
 }
 

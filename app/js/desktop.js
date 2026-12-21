@@ -28,28 +28,15 @@ export function initTitlebar() {
   // Update-Hinweise
   desktop.update.onStatus(({ status, version }) => {
     if (status === 'available') toast(`Update ${version || ''} wird heruntergeladen…`, 'info');
-    if (status === 'ready') autoRestartForUpdate(version);
+    if (status === 'ready') showUpdateBanner(version);
   });
 }
 
-// Automatisch aktualisieren: Ist ein Update fertig geladen, startet Nyx nach 10 Sekunden von selbst neu –
-// immer, auch mitten im Anruf (still installiert, danach öffnet sich Nyx wieder).
-let pendingUpdate = null;
-export function autoRestartForUpdate(version, install = () => desktop.update.install(), countdown = 10) {
-  if (pendingUpdate) return;
-  const v = version ? ` ${version}` : '';
-  const b = el(`<div class="update-banner">${icon('sparkle')}<span class="ub-txt"></span>
-    <button class="btn primary sm ub-now">Jetzt neu starten</button></div>`);
-  const txt = b.querySelector('.ub-txt');
-  let left = countdown, done = false;
-  const go = () => { if (done) return; done = true; clearInterval(pendingUpdate?.timer); b.remove(); install(); };
-  b.querySelector('.ub-now').addEventListener('click', go);
-  const tick = () => {
-    if (left <= 0) return go();
-    txt.textContent = `Update${v} wird installiert – Nyx startet in ${left} s neu`;
-    left--;
-  };
-  pendingUpdate = { version, timer: setInterval(tick, 1000) };
+function showUpdateBanner(version) {
+  if (document.querySelector('.update-banner')) return;
+  const b = el(`<div class="update-banner">${icon('sparkle')}<span>Update ${version || ''} ist bereit!</span>
+    <button class="btn primary sm">Jetzt neu starten</button><button class="icon-btn sm" title="Später">${icon('x')}</button></div>`);
+  b.querySelector('.btn').addEventListener('click', () => desktop.update.install());
+  b.querySelector('.icon-btn').addEventListener('click', () => b.remove());
   document.body.appendChild(b);
-  tick();
 }
