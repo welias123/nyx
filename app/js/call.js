@@ -20,6 +20,9 @@ export const FPS = [30, 60, 120, 240];
 // Mbit/s bei 30/60/120/240 FPS – mehr Bilder pro Sekunde brauchen mehr Upload
 const BITRATE = { 720: [3.5, 5, 8, 12], 1080: [6, 9, 14, 20], 1440: [10, 16, 25, 35], source: [14, 24, 35, 50] };
 export const nearestFps = f => FPS.reduce((a, b) => (Math.abs(b - f) < Math.abs(a - f) ? b : a), 60);
+// Bewegt sich nichts auf dem Bildschirm, schickt Windows kaum neue Bilder – dann nicht "1 FPS" anzeigen, sondern ehrlich "Standbild"
+const fpsTxt = (fps, mbps) => fps <= 2 ? 'Standbild – nichts bewegt sich' : `${fps} FPS · ${mbps} Mbit/s`;
+
 export function qualityOf(resKey = settings.streamRes, fps = settings.streamFps) {
   const r = RESOLUTIONS.find(x => x.key === resKey) || RESOLUTIONS[2];
   fps = nearestFps(Number(fps) || 60);
@@ -913,7 +916,7 @@ async function updateStats() {
       rep.forEach(r => {
         if (r.type === 'inbound-rtp' && r.kind === 'video') {
           const s = fmt(r, 'inS', 'bytesReceived');
-          C.stageEl.querySelector('[data-tile="peer-screen"] .stream-stats').textContent = s.w ? `${s.w}×${s.h} · ${s.fps} FPS · ${s.mbps} Mbit/s${codecInfo(rep, r, r.powerEfficientDecoder)}` : 'Warte auf Bild…';
+          C.stageEl.querySelector('[data-tile="peer-screen"] .stream-stats').textContent = s.w ? `${s.w}×${s.h} · ${fpsTxt(s.fps, s.mbps)}${codecInfo(rep, r, r.powerEfficientDecoder)}` : 'Warte auf Bild…';
         }
       });
     }
@@ -923,7 +926,7 @@ async function updateStats() {
         if (r.type === 'outbound-rtp' && r.kind === 'video') {
           const s = fmt(r, 'outS', 'bytesSent');
           const lim = { cpu: ' · ⚠ CPU am Limit', bandwidth: ' · ⚠ Internet am Limit' }[s.lim] || '';
-          C.stageEl.querySelector('[data-tile="my-screen"] .stream-stats').textContent = s.w ? `${s.w}×${s.h} · ${s.fps} FPS · ${s.mbps} Mbit/s${codecInfo(rep, r, r.powerEfficientEncoder)}${lim}` : 'Startet…';
+          C.stageEl.querySelector('[data-tile="my-screen"] .stream-stats').textContent = s.w ? `${s.w}×${s.h} · ${fpsTxt(s.fps, s.mbps)}${codecInfo(rep, r, r.powerEfficientEncoder)}${lim}` : 'Startet…';
         }
       });
     }

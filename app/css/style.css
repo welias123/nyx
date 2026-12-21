@@ -851,3 +851,19 @@ img, video { -webkit-user-drag: none; }
 .stage-main.focus-mode .screen-tile:not(.focused) { flex: 0 0 220px !important; max-height: 124px; }
 .stage-main.focus-mode .user-tile { width: 140px; }
 .call-stage:fullscreen .stage-main.focus-mode .tile.focused { max-height: calc(100vh - 230px); }
+
+/* Stream-Ansicht (1.1.8): großer Bildschirm oben, kleine Kacheln darunter – nichts rutscht mehr unter die Knöpfe */
+.call-stage:has(> .stage-main.has-screen) { height: 74vh; max-height: none; }
+.call-stage:fullscreen:has(> .stage-main.has-screen) { height: 100vh; }
+.stage-main { overflow: hidden; }
+.stage-main.has-screen { align-content: center; row-gap: 10px; }
+.stage-main.has-screen .screen-tile { flex: 0 1 auto !important; width: auto; height: calc(100% - 100px); max-height: none; max-width: 100%; aspect-ratio: 16/9; }
+.stage-main.has-screen:has(.screen-tile:not([hidden]) + .screen-tile:not([hidden])) .screen-tile { max-width: calc(50% - 6px); }
+.stage-main.has-screen .user-tile { width: 160px; height: 90px; flex: 0 0 auto; }
+.stage-main.focus-mode .tile.focused { max-width: 100% !important; height: calc(100% - 100px); max-height: none; }
+.stage-main.focus-mode .screen-tile:not(.focused) { flex: 0 0 160px !important; height: 90px; max-height: none; max-width: none; }
+.stage-main.focus-mode .user-tile { width: 160px; }
+.call-stage:fullscreen .stage-main.focus-mode .tile.focused { max-height: none; }
+.stage-main.has-screen .user-tile .tile-av { transform: translateY(-9px); }
+.stage-main.has-screen .user-tile .avatar { --s: 40px !important; }
+.stage-main.has-screen .user-tile .tile-name { font-size: 11.5px; padding: 2px 7px; left: 6px; bottom: 5px; }

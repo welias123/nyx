@@ -23,6 +23,9 @@ const nameOf = uid => (V ? nameIn(V.sid, uid) : profileOf(uid)?.displayName) || 
 const userVol = uid => Number(localStorage.getItem(`nyx.uvol.${uid}`) ?? 100) / 100;
 
 // ================= Wer ist in welchem Sprachkanal (für die Kanalliste) =================
+// Bewegt sich nichts auf dem Bildschirm, schickt Windows kaum neue Bilder – dann nicht "1 FPS" anzeigen, sondern ehrlich "Standbild"
+const fpsTxt = (fps, mbps) => fps <= 2 ? 'Standbild – nichts bewegt sich' : `${fps} FPS · ${mbps} Mbit/s`;
+
 export function watchVoiceChannels(sid) {
   if (!rtdb) return () => {};
   const subs = new Map();
@@ -658,7 +661,7 @@ async function statsLoop() {
           if (r.type !== 'inbound-rtp' || r.kind !== 'video') return;
           const s = fmt(r, 'in', 'bytesReceived', p.stats);
           const box = v.tiles.get(`w:${p.uid}`)?.querySelector('.stream-stats');
-          if (box) box.textContent = s.w ? `${s.w}×${s.h} · ${s.fps} FPS · ${s.mbps} Mbit/s${codec(rep, r, r.powerEfficientDecoder)}` : 'Warte auf Bild…';
+          if (box) box.textContent = s.w ? `${s.w}×${s.h} · ${fpsTxt(s.fps, s.mbps)}${codec(rep, r, r.powerEfficientDecoder)}` : 'Warte auf Bild…';
         });
       }
     }
@@ -672,7 +675,7 @@ async function statsLoop() {
           if (r.type !== 'outbound-rtp' || r.kind !== 'video') return;
           const s = fmt(r, 'out', 'bytesSent', p.stats);
           const lim = { cpu: ' · ⚠ CPU am Limit', bandwidth: ' · ⚠ Internet am Limit' }[s.lim] || '';
-          box.textContent = `${viewers} ${viewers === 1 ? 'Zuschauer' : 'Zuschauer'} · ${s.w ? `${s.w}×${s.h} · ${s.fps} FPS · ${s.mbps} Mbit/s${codec(rep, r, r.powerEfficientEncoder)}${lim}` : 'Startet…'}`;
+          box.textContent = `${viewers} ${viewers === 1 ? 'Zuschauer' : 'Zuschauer'} · ${s.w ? `${s.w}×${s.h} · ${fpsTxt(s.fps, s.mbps)}${codec(rep, r, r.powerEfficientEncoder)}${lim}` : 'Startet…'}`;
         });
       } else if (box) box.textContent = 'Noch niemand schaut zu';
     }
