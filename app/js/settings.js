@@ -179,7 +179,7 @@ const RENDER = {
     const bar = root.querySelector('#save-bar');
     const dirty = () => JSON.stringify(data) !== JSON.stringify(orig);
     const update = () => {
-      card.innerHTML = profileCardHTML({ ...state.me, ...data }, { cls: 'preview' });
+      card.innerHTML = profileCardHTML({ ...state.me, ...data }, { cls: 'preview', full: true });
       bar.classList.toggle('show', dirty());
       root.querySelectorAll('.swatch[data-c]').forEach(s => s.classList.toggle('active', s.dataset.c === data.bannerColor));
       root.querySelector('#p-bio-c').textContent = `${data.bio.length}/300`;

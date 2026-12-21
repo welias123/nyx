@@ -265,12 +265,28 @@ export function favoritesEditor(favs, onChange) {
 }
 
 // ================= Profilkarte =================
-export function profileCardHTML(p, { cls = '', avatarSize = 88 } = {}) {
+// full: alles untereinander statt in Tabs (für die Vorschau beim Bearbeiten)
+export function profileCardHTML(p, { cls = '', avatarSize = 88, full = false } = {}) {
   p = p || {};
   const favs = p.favorites || {};
   const hasFavs = FAV_CATS.some(c => favs[c.key]?.length);
   const st = presenceOf(p.uid);
   const since = toDate(p.createdAt);
+  const bioHTML = p.bio ? `<div class="pc-sec"><h4>Über mich</h4><p class="pc-bio">${esc(p.bio)}</p></div>` : '';
+  const gamesHTML = `<div class="pc-sec"><h4>${icon('gamepad')} Top 3 Spiele</h4>
+          <div class="pc-games">${(p.games || []).map((g, i) => `<div class="pc-game">${gameTile(g)}<span class="gp-rank">#${i + 1}</span></div>`).join('') || '<span class="muted small">Noch keine Spiele gewählt</span>'}</div>
+        </div>`;
+  const favsHTML = FAV_CATS.filter(c => favs[c.key]?.length).map(c => `<div class="pc-sec"><h4>${icon('film')} ${c.label}</h4>
+          <div class="pc-favs">${favs[c.key].map(favOf).map(f => `<div class="pc-fav" title="${esc(f.t)}">${favCover(f)}<span>${esc(f.t)}</span></div>`).join('')}</div></div>`).join('');
+  const sinceHTML = since ? `<div class="pc-sec"><h4>Mitglied seit</h4><p class="small muted">${since.toLocaleDateString('de-DE', { day: 'numeric', month: 'long', year: 'numeric' })}</p></div>` : '';
+  const content = full
+    ? `<div class="pc-pane pc-full">${bioHTML}${gamesHTML}${favsHTML}${sinceHTML}</div>`
+    : `<div class="pc-tabs">
+        <button type="button" class="active" data-pt="about">Über mich</button>
+        ${hasFavs ? '<button type="button" data-pt="favs">Animes, Filme &amp; Serien</button>' : ''}
+      </div>
+      <div class="pc-pane" data-pane="about">${bioHTML}${gamesHTML}${sinceHTML}</div>
+      ${hasFavs ? `<div class="pc-pane" data-pane="favs" hidden>${favsHTML}</div>` : ''}`;
   return `<div class="pcard ${cls}" style="--banner:${esc(p.bannerColor || '#8b5cf6')}">
     <div class="pc-banner">${p.bannerUrl ? `<img src="${esc(p.bannerUrl)}" alt="" data-hb>` : ''}</div>
     <div class="pc-head">
@@ -282,21 +298,7 @@ export function profileCardHTML(p, { cls = '', avatarSize = 88 } = {}) {
         <div class="pc-user">@${esc(p.username || 'benutzername')}</div>
         ${p.customStatus ? `<div class="pc-cstatus">${esc(p.customStatus)}</div>` : (p.uid ? `<div class="pc-cstatus dim">${PRESENCE[st]?.label || ''}</div>` : '')}
       </div>
-      <div class="pc-tabs">
-        <button type="button" class="active" data-pt="about">Über mich</button>
-        ${hasFavs ? '<button type="button" data-pt="favs">Animes &amp; Filme</button>' : ''}
-      </div>
-      <div class="pc-pane" data-pane="about">
-        ${p.bio ? `<div class="pc-sec"><h4>Über mich</h4><p class="pc-bio">${esc(p.bio)}</p></div>` : ''}
-        <div class="pc-sec"><h4>${icon('gamepad')} Top 3 Spiele</h4>
-          <div class="pc-games">${(p.games || []).map((g, i) => `<div class="pc-game">${gameTile(g)}<span class="gp-rank">#${i + 1}</span></div>`).join('') || '<span class="muted small">Noch keine Spiele gewählt</span>'}</div>
-        </div>
-        ${since ? `<div class="pc-sec"><h4>Mitglied seit</h4><p class="small muted">${since.toLocaleDateString('de-DE', { day: 'numeric', month: 'long', year: 'numeric' })}</p></div>` : ''}
-      </div>
-      ${hasFavs ? `<div class="pc-pane" data-pane="favs" hidden>
-        ${FAV_CATS.filter(c => favs[c.key]?.length).map(c => `<div class="pc-sec"><h4>${icon('film')} ${c.label}</h4>
-          <div class="pc-favs">${favs[c.key].map(favOf).map(f => `<div class="pc-fav" title="${esc(f.t)}">${favCover(f)}<span>${esc(f.t)}</span></div>`).join('')}</div></div>`).join('')}
-      </div>` : ''}
+      ${content}
     </div></div>`;
 }
 
@@ -396,7 +398,7 @@ export function renderOnboarding(root, existing, onDone) {
   const back = root.querySelector('#ob-back');
   const previewBox = root.querySelector('#ob-card');
   bindProfileCard(previewBox);
-  const preview = () => { previewBox.innerHTML = profileCardHTML({ ...data, uid: null }, { cls: 'preview' }); };
+  const preview = () => { previewBox.innerHTML = profileCardHTML({ ...data, uid: null }, { cls: 'preview', full: true }); };
 
   root.querySelector('#ob-logout').addEventListener('click', () => signOut(auth));
 
