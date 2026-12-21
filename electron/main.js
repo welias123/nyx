@@ -45,6 +45,9 @@ app.setAppUserModelId(app.isPackaged ? 'app.nyx.desktop' : 'app.nyx.desktop.dev'
 // Für flüssiges Streaming: kein Drosseln, wenn das Fenster im Hintergrund ist
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
 app.commandLine.appendSwitch('disable-background-timer-throttling');
+// Grafikkarten-Encoder (NVENC/AMF/QuickSync) regeln die Bitrate selbst – wie bei Discord/OBS.
+// Chromiums eigene Software-Steuerung dafür hielt die Bitrate bei viel Bewegung zu niedrig (QP 50+ = Pixelbrei).
+app.commandLine.appendSwitch('disable-features', 'MediaFoundationUseSoftwareRateCtrl,MediaFoundationUseSWBRCForH264Camera,MediaFoundationUseSWBRCForH264Desktop');
 
 // Eigenes Protokoll nyx:// – lädt die App-Dateien wie eine echte Webseite (für Module, IndexedDB usw.)
 protocol.registerSchemesAsPrivileged([{

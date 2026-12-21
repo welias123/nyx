@@ -207,7 +207,38 @@ namespace Nyx
                 if (dupl == IntPtr.Zero)
                 {
                     Thread.Sleep(50); dupl = Duplicate();
-                    if (dupl != IntPtr.Zero) { acquire = Fn<AcqFn>(dupl, 8); release = Fn<VoidHrFn>(dupl, 14); shape = Fn<ShapeFn>(dupl, 11); }
+                    if (dupl != IntPtr.Zero)
+                    {
+                        acquire = Fn<AcqFn>(dupl, 8); release = Fn<VoidHrFn>(dupl, 14); shape = Fn<ShapeFn>(dupl, 11);
+                        // Hat ein Spiel die Auflösung gewechselt (z. B. Vollbild mit eigener Auflösung)? Dann den Eingang neu bauen –
+                        // sonst passt das neue Bild nicht in die alte Textur, das Kopieren schlägt still fehl und der Stream friert ein.
+                        Fn<PtrFn>(dupl, 7)(dupl, ddesc);
+                        int nsw = Marshal.ReadInt32(ddesc, 0), nsh = Marshal.ReadInt32(ddesc, 4);
+                        if ((nsw != sw || nsh != sh) && nsw > 0 && nsh > 0)
+                        {
+                            IntPtr nTex = IntPtr.Zero, nEnum = IntPtr.Zero, nVp = IntPtr.Zero, nIn = IntPtr.Zero, nOut = IntPtr.Zero;
+                            bool ok = createTex(device, U32s(nsw, nsh, 1, 1, 87, 1, 0, 0, 0x20 | 0x8, 0, 0), IntPtr.Zero, out nTex) >= 0
+                                && Fn<VpEnumFn>(vdev, 10)(vdev, U32s(0, fps, 1, nsw, nsh, fps, 1, tw, th, 0), out nEnum) >= 0
+                                && Fn<VpFn>(vdev, 4)(vdev, nEnum, 0, out nVp) >= 0
+                                && Fn<VpViewFn>(vdev, 8)(vdev, nTex, nEnum, U32s(0, 1, 0, 0), out nIn) >= 0
+                                && Fn<VpViewFn>(vdev, 9)(vdev, outTex, nEnum, U32s(1, 0, 0, 0), out nOut) >= 0;
+                            if (ok)
+                            {
+                                Rel(inView); Rel(outView); Rel(vp); Rel(venum); Rel(inTex);
+                                inTex = nTex; venum = nEnum; vp = nVp; inView = nIn; outView = nOut; sw = nsw; sh = nsh;
+                                Fn<VpStreamCsFn>(vctx, 28)(vctx, vp, 0, U32s(0));
+                                Fn<VpOutCsFn>(vctx, 15)(vctx, vp, U32s(4 | (1 << 4)));
+                                Fn<VpStreamBoolFn>(vctx, 37)(vctx, vp, 0, 0);
+                                Marshal.WriteIntPtr(streams, 32, inView);
+                                try { Console.Error.WriteLine("NEU " + sw + "x" + sh); Console.Error.Flush(); } catch { }
+                            }
+                            else
+                            {
+                                Rel(nOut); Rel(nIn); Rel(nVp); Rel(nEnum); Rel(nTex);
+                                Rel(dupl); dupl = IntPtr.Zero; // gleich nochmal versuchen
+                            }
+                        }
+                    }
                 }
                 else
                 {
