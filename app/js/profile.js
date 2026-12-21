@@ -3,6 +3,7 @@ import { state, emit } from './state.js';
 import { GAMES, findGame, gameCover } from './games.js';
 import { esc, icon, toast, avatarHTML, openModal, presenceOf, PRESENCE, hashHue, logoSVG, debounce, toDate, el } from './ui.js';
 import { desktop } from './desktop.js';
+import { activityCardHTML } from './activity.js';
 import { welcomeMailReady, sendWelcomeMail } from './welcome-mail.js';
 
 export const USERNAME_RE = /^[a-z0-9_.]{3,20}$/;
@@ -298,6 +299,7 @@ export function profileCardHTML(p, { cls = '', avatarSize = 88, full = false } =
         <div class="pc-user">@${esc(p.username || 'benutzername')}</div>
         ${p.customStatus ? `<div class="pc-cstatus">${esc(p.customStatus)}</div>` : (p.uid ? `<div class="pc-cstatus dim">${PRESENCE[st]?.label || ''}</div>` : '')}
       </div>
+      ${p.uid ? activityCardHTML(p) : ''}
       ${content}
     </div></div>`;
 }

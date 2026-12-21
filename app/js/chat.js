@@ -1,5 +1,5 @@
 // Direktnachrichten
-import { db, doc, collection, query, where, orderBy, limitToLast, onSnapshot, serverTimestamp, writeBatch, deleteDoc, updateDoc } from './firebase.js';
+import { db, doc, collection, query, where, orderBy, limitToLast, onSnapshot, serverTimestamp, writeBatch, deleteDoc, updateDoc, getDocs, arrayUnion, arrayRemove } from './firebase.js';
 import { state, emit, on, pairId, runCleanup, setCleanup } from './state.js';
 import { setTyping, watchTyping } from './presence.js';
 import { profileCardHTML, bindProfileCard, openProfile } from './profile.js';
@@ -89,6 +89,8 @@ export function openChat(fid) {
           <div class="mh-spacer"></div>
           <button class="icon-btn" data-act="call" title="Sprachanruf starten">${icon('phone')}</button>
           <button class="icon-btn" data-act="video" title="Videoanruf starten">${icon('video')}</button>
+          <button class="icon-btn" data-act="pins" title="Angepinnte Nachrichten">${icon('pin')}</button>
+          <button class="icon-btn" data-act="add-people" title="Freunde hinzufügen (Gruppe)">${icon('userPlus')}</button>
           <button class="icon-btn ${showProfile ? 'active' : ''}" data-act="toggle-profile" title="Profil anzeigen">${icon('panel')}</button>
         </header>
         <div id="ring-slot"></div>
@@ -192,6 +194,8 @@ export function openChat(fid) {
       localStorage.setItem('nyx.showProfile', onp ? '1' : '0');
     }
     if (act === 'emoji') openEmojiPicker(e.target.closest('[data-act]'), input);
+    if (act === 'pins') { openPins(e.target.closest('[data-act]'), collection(db, 'chats', pair, 'messages')); return; }
+    if (act === 'add-people') { (await import('./groups.js')).addPeopleFromDM(fid, e.target.closest('[data-act]')); return; }
     if (await messageAction(e, { msgs: messages, msgRef: id => doc(db, 'chats', pair, 'messages', id), form, input, nameOf: uid => dmAuthor(uid).displayName })) return;
     const av = e.target.closest('[data-uid-av]'); if (av) openProfile(av.dataset.uidAv, {});
   });
@@ -327,8 +331,9 @@ const dmMentions = name => {
 // Gemeinsame Nachrichten-Darstellung für Direktnachrichten UND Server-Kanäle
 export function renderMessages(msgs, {
   authorOf = dmAuthor, nameOf = a => a.displayName, colorOf = () => null,
-  mentions = dmMentions, canDelete = m => m.from === state.user.uid, isMentioned = () => false,
+  mentions = dmMentions, canDelete = m => m.from === state.user.uid, isMentioned = () => false, canPin = () => true,
 } = {}) {
+  const who = uid => nameOf(authorOf(uid)) || 'Unbekannt';
   const me = state.user.uid;
   let out = '';
   let prev = null;
@@ -342,6 +347,11 @@ export function renderMessages(msgs, {
       out += `<div class="msg system ${m.missed ? 'missed' : ''}"><span class="sys-ic">${icon('phone')}</span>
         <span>${m.missed ? `${caller} angerufen – <b>verpasster Anruf</b>` : `${caller} einen Anruf gestartet, der <b>${fmtDuration(m.duration)}</b> gedauert hat.`}</span>
         <time>${fmtStamp(d)}</time></div>`;
+      prev = { from: null, d };
+      continue;
+    }
+    if (m.type && m.type.startsWith('g')) {
+      out += systemLineHTML(m, name, d);
       prev = { from: null, d };
       continue;
     }
@@ -363,16 +373,20 @@ export function renderMessages(msgs, {
       const ra = authorOf(reply.from);
       replyHTML = `<button class="msg-reply" data-jump="${esc(reply.id)}">${avatarHTML(ra, 16)}<b style="${colorOf(reply.from) ? `color:${colorOf(reply.from)}` : ''}">${esc(nameOf(ra) || 'Unbekannt')}</b><span>${esc((reply.text || '').slice(0, 120)) || '<i>Anhang</i>'}</span></button>`;
     }
-    out += `<div class="msg ${grouped ? 'grouped' : ''} ${m.from === me ? 'mine' : ''} ${mentioned ? 'mentioned' : ''} ${reply ? 'has-reply' : ''}" data-id="${m.id}">
+    out += `<div class="msg ${grouped ? 'grouped' : ''} ${m.from === me ? 'mine' : ''} ${mentioned ? 'mentioned' : ''} ${reply ? 'has-reply' : ''} ${m.pinned ? 'pinned' : ''}" data-id="${m.id}">
       ${replyHTML}
       ${grouped ? `<time class="side-time">${fmtTime(d)}</time>` : `<button class="msg-av" data-uid-av="${esc(author.uid)}">${avatarHTML(author, 40)}</button>`}
       <div class="msg-body">
-        ${grouped ? '' : `<div class="msg-meta"><b data-uid-av="${esc(author.uid)}" ${color ? `style="color:${color}"` : ''}>${name}</b><time>${fmtStamp(d)}</time></div>`}
+        ${grouped ? '' : `<div class="msg-meta"><b data-uid-av="${esc(author.uid)}" ${color ? `style="color:${color}"` : ''}>${name}</b><time>${fmtStamp(d)}</time>${m.pinned ? `<span class="pin-tag">${icon('pin')} Angepinnt</span>` : ''}</div>`}
         ${onlyLink ? '' : `<div class="msg-text ${jumbo ? 'jumbo' : ''}">${formatText(text, { mentions })}${m.editedAt ? '<small class="edited">(bearbeitet)</small>' : ''}</div>`}
         ${embedsFor(text)}
+        ${reactionsHTML(m, who)}
       </div>
       <div class="msg-tools">
+        ${QUICK.slice(0, 3).map(q => `<button class="icon-btn sm qr" data-quick="${q}" title="Mit ${q} reagieren">${q}</button>`).join('')}
+        <button class="icon-btn sm" data-act="react-msg" title="Reaktion hinzufügen">${icon('smilePlus')}</button>
         <button class="icon-btn sm" data-act="reply-msg" title="Antworten">${icon('reply')}</button>
+        ${canPin(m) ? `<button class="icon-btn sm ${m.pinned ? 'on' : ''}" data-act="pin-msg" title="${m.pinned ? 'Nicht mehr anpinnen' : 'Anpinnen'}">${icon('pin')}</button>` : ''}
         ${m.from === me ? `<button class="icon-btn sm" data-act="edit-msg" title="Bearbeiten">${icon('edit')}</button>` : ''}
         ${canDelete(m) ? `<button class="icon-btn sm danger" data-act="del-msg" title="Löschen">${icon('trash')}</button>` : ''}
       </div>
@@ -398,6 +412,15 @@ export async function messageAction(e, { msgs, msgRef, form, input, nameOf }) {
   const act = e.target.closest('[data-act]')?.dataset.act;
   const id = e.target.closest('[data-id]')?.dataset.id;
   const m = id && msgs.find(x => x.id === id);
+  const rx = e.target.closest('[data-react],[data-quick]');
+  if (m && rx) { toggleReaction(msgRef(id), m, rx.dataset.react || rx.dataset.quick); return true; }
+  if (m && act === 'react-msg') { openReactPicker(e.target.closest('[data-act]'), em => toggleReaction(msgRef(id), m, em)); return true; }
+  if (m && act === 'pin-msg') {
+    updateDoc(msgRef(id), { pinned: !m.pinned, pinnedBy: state.user.uid, pinnedAt: serverTimestamp() })
+      .then(() => toast(m.pinned ? 'Nachricht gelöst' : '📌 Nachricht angepinnt', 'success'))
+      .catch(err => toast(`Anpinnen fehlgeschlagen: ${err.message}`, 'error'));
+    return true;
+  }
   if (!m || !['reply-msg', 'edit-msg', 'del-msg'].includes(act)) return false;
   if (act === 'reply-msg') replyBar(form, input, m, nameOf(m.from) || 'Unbekannt');
   if (act === 'edit-msg') {
@@ -407,6 +430,81 @@ export async function messageAction(e, { msgs, msgRef, form, input, nameOf }) {
   if (act === 'del-msg' && await confirmDialog({ title: 'Nachricht löschen?', text: 'Das kann nicht rückgängig gemacht werden.', ok: 'Löschen', danger: true }))
     deleteDoc(msgRef(id)).catch(err => toast(err.message, 'error'));
   return true;
+}
+
+// ---------- Reaktionen ----------
+export const QUICK = ['👍', '😂', '🔥', '❤️', '😮', '😢', '💀', '🎉'];
+function reactionsHTML(m, who) {
+  const me = state.user.uid;
+  const map = new Map();
+  for (const [uid, list] of Object.entries(m.reactions || {})) {
+    if (!Array.isArray(list)) continue;
+    for (const e of list) { if (!map.has(e)) map.set(e, []); map.get(e).push(uid); }
+  }
+  if (!map.size) return '';
+  return `<div class="reacts">${[...map].map(([e, uids]) => `<button type="button" class="react ${uids.includes(me) ? 'mine' : ''}" data-react="${esc(e)}" title="${esc(uids.map(who).join(', '))}"><span>${esc(e)}</span><b>${uids.length}</b></button>`).join('')}<button type="button" class="react add" data-act="react-msg" title="Reaktion hinzufügen">${icon('smilePlus')}</button></div>`;
+}
+export function toggleReaction(ref, m, emoji) {
+  const me = state.user.uid;
+  const mine = m.reactions?.[me] || [];
+  if (!mine.includes(emoji) && mine.length >= 10) return toast('Maximal 10 Reaktionen pro Nachricht.', 'warn');
+  return updateDoc(ref, { [`reactions.${me}`]: mine.includes(emoji) ? arrayRemove(emoji) : arrayUnion(emoji) })
+    .catch(err => toast(`Reaktion fehlgeschlagen: ${err.message}`, 'error'));
+}
+export function openReactPicker(anchor, pick) {
+  const { el: p, close } = popover(anchor, `<div class="emoji-picker react-picker"><div class="rp-quick">${QUICK.map(e => `<button type="button" data-e="${e}">${e}</button>`).join('')}</div>${Object.entries(EMOJIS).map(([k, v]) =>
+    `<div class="ep-cat">${k}</div><div class="ep-grid">${v.split(' ').map(e => `<button type="button" data-e="${e}">${e}</button>`).join('')}</div>`).join('')}</div>`, { side: 'top', align: 'end', cls: 'emoji-pop' });
+  p.addEventListener('click', e => { const b = e.target.closest('[data-e]'); if (!b) return; pick(b.dataset.e); if (!e.shiftKey) close(); });
+}
+
+// ---------- Angepinnte Nachrichten ----------
+export async function openPins(anchor, colRef, { authorOf = dmAuthor, nameOf = a => a.displayName, canPin = () => true } = {}) {
+  const { el: p, close } = popover(anchor, `<div class="pins-pop"><div class="pins-head">${icon('pin')}<b>Angepinnte Nachrichten</b></div><div class="pins-list"><div class="pins-empty muted small">Lade…</div></div></div>`, { side: 'bottom', align: 'end', cls: 'pins-popover' });
+  const box = p.querySelector('.pins-list');
+  let list = [];
+  try {
+    const snap = await getDocs(query(colRef, where('pinned', '==', true)));
+    list = snap.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => toMs(b.pinnedAt) - toMs(a.pinnedAt));
+  } catch (err) { box.innerHTML = `<div class="pins-empty muted small">Konnte nicht laden: ${esc(err.message)}</div>`; return; }
+  const draw = () => {
+    box.innerHTML = list.length ? list.map(m => {
+      const a = authorOf(m.from);
+      return `<div class="pin-item" data-pin="${esc(m.id)}">${avatarHTML(a, 32)}<div class="pi-body"><div class="pi-meta"><b>${esc(nameOf(a) || 'Unbekannt')}</b><time>${fmtStamp(toDate(m.createdAt) || new Date())}</time></div><div class="pi-text">${formatText(m.text || '') || '<i>Anhang</i>'}</div></div>
+        ${canPin(m) ? `<button class="icon-btn sm" data-unpin="${esc(m.id)}" title="Nicht mehr anpinnen">${icon('x')}</button>` : ''}</div>`;
+    }).join('') : `<div class="pins-empty">${icon('pin')}<b>Noch nichts angepinnt</b><small class="muted">Fahr über eine Nachricht und klick auf die Nadel, um sie hier zu speichern.</small></div>`;
+  };
+  draw();
+  p.addEventListener('click', e => {
+    const un = e.target.closest('[data-unpin]')?.dataset.unpin;
+    if (un) {
+      e.stopPropagation();
+      updateDoc(doc(colRef, un), { pinned: false, pinnedBy: state.user.uid, pinnedAt: serverTimestamp() }).catch(err => toast(err.message, 'error'));
+      list = list.filter(x => x.id !== un); draw();
+      return;
+    }
+    const id = e.target.closest('[data-pin]')?.dataset.pin;
+    if (!id) return;
+    const t = document.querySelector(`.msg[data-id="${CSS.escape(id)}"]`);
+    if (!t) { toast('Die Nachricht ist zu alt, um dorthin zu springen.', 'info'); return; }
+    close();
+    t.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    t.classList.remove('flash'); void t.offsetWidth; t.classList.add('flash');
+  });
+}
+
+// Systemzeilen in Gruppen (erstellt, hinzugefügt, verlassen, Anruf)
+function systemLineHTML(m, name, d) {
+  const by = `<b data-uid-av="${esc(m.from)}">${name}</b>`;
+  const nm = u => u === state.user.uid ? 'dich' : (state.friends.get(u) || state.profiles.get(u))?.displayName || m.names?.[u] || 'Unbekannt';
+  const others = (m.uids || []).map(u => `<b>${esc(nm(u))}</b>`).join(', ');
+  const txt = m.type === 'gcreate' ? `${by} hat die Gruppe erstellt${others ? ` mit ${others}` : ''}.`
+    : m.type === 'gadd' ? `${by} hat ${others} zur Gruppe hinzugefügt.`
+    : m.type === 'gleave' ? `${by} hat die Gruppe verlassen.`
+    : m.type === 'gname' ? `${by} hat die Gruppe in <b>${esc(m.text || '')}</b> umbenannt.`
+    : m.type === 'gcall' ? `${by} hat einen Gruppenanruf gestartet.`
+    : esc(m.text || '');
+  const ic = m.type === 'gleave' ? 'logout' : m.type === 'gcall' ? 'phone' : m.type === 'gname' ? 'edit' : 'userPlus';
+  return `<div class="msg system ${m.type === 'gleave' ? 'missed' : 'join'}"><span class="sys-ic">${icon(ic)}</span><span>${txt}</span><time>${fmtStamp(d)}</time></div>`;
 }
 
 export function replyBar(composer, input, msg, author) {

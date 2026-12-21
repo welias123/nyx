@@ -7,6 +7,8 @@ import { RESOLUTIONS, FPS, qualityOf, nearestFps, uploadNeed } from './call.js';
 import { mediaField, gamePicker, favoritesEditor, profileCardHTML, bindProfileCard, claimUsername, saveProfile, USERNAME_RE, BANNER_COLORS, isUsernameFree } from './profile.js';
 import { el, esc, icon, toast, avatarHTML, copyText, debounce } from './ui.js';
 import { desktop } from './desktop.js';
+import { myDetectedGame } from './activity.js';
+import { on as onEvt } from './state.js';
 
 // ---------- Farbthemen ----------
 export const THEMES = {
@@ -38,6 +40,7 @@ const SECTIONS = [
   { id: 'voice', label: 'Sprache & Video', ic: 'mic' },
   { id: 'stream', label: 'Streaming', ic: 'screen' },
   { id: 'sounds', label: 'Benachrichtigungen', ic: 'bell' },
+  { id: 'activity', label: 'Spiel-Aktivität', ic: 'gamepad' },
   { id: 'appearance', label: 'Darstellung', ic: 'palette' },
   { id: 'keys', label: 'Tastenkürzel', ic: 'keyboard' },
   ...(desktop ? [{ id: 'app', label: 'Windows', ic: 'monitor' }] : []),
@@ -432,6 +435,26 @@ const RENDER = {
       const r = e.target.closest('[data-ring]');
       if (r) { setSetting('ringtone', r.dataset.ring); root.querySelectorAll('.ring').forEach(x => x.classList.toggle('active', x === r)); if (!play) previewRingtone(r.dataset.ring); }
     });
+  },
+
+  activity(root) {
+    const draw = () => {
+      const g = myDetectedGame();
+      const box = root.querySelector('#act-now');
+      if (box) box.innerHTML = g
+        ? `<div class="act-card big"><div class="act-cover">${g.cover ? `<img src="${esc(g.cover)}" alt="" data-hb>` : ''}${icon('gamepad')}</div><div class="act-txt"><small>Gerade erkannt</small><b>${esc(g.name)}</b><small>${settings.shareActivity ? 'Deine Freunde sehen: „Spielt ' + esc(g.name) + '“' : 'Wird nicht angezeigt (ausgeschaltet)'}</small></div></div>`
+        : `<div class="act-card big empty"><div class="act-cover">${icon('gamepad')}</div><div class="act-txt"><b>Kein Spiel erkannt</b><small>Starte ein Spiel – nach ein paar Sekunden steht es hier.</small></div></div>`;
+    };
+    root.innerHTML = `<h1>Spiel-Aktivität</h1>
+      <p class="muted">Nyx erkennt automatisch, welches Spiel du gerade spielst, und zeigt es deinen Freunden – mit Cover, in der Freundesliste, im Profil und in Servern.</p>
+      <div id="act-now"></div>
+      ${toggleRow('shareActivity', 'Zeige, was ich spiele', 'Aus = niemand sieht dein Spiel. Im Status „Unsichtbar“ wird es auch nie gezeigt.')}
+      <p class="muted small">Erkannt werden über 150 bekannte Spiele sowie alle Steam- und Epic-Spiele. Nyx schaut nur, welche Programme laufen – sonst nichts.</p>`;
+    bindSettings(root, draw);
+    draw();
+    const off = onEvt('activity', draw);
+    const iv = setInterval(draw, 5000);
+    return () => { off(); clearInterval(iv); };
   },
 
   appearance(root) {

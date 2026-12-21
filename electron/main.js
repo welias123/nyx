@@ -9,6 +9,7 @@ const { spawn } = require('child_process');
 const http = require('http');
 const crypto = require('crypto');
 const { pathToFileURL } = require('url');
+const activity = require('./activity');
 
 const APP_DIR = path.join(__dirname, '..', 'app');
 const ICON = path.join(APP_DIR, 'assets', process.platform === 'win32' ? 'icon.ico' : 'icon.png');
@@ -237,6 +238,8 @@ function setupIpc() {
   ipcMain.handle('sysaudio:start', e => startSysAudio(e.sender));
   ipcMain.handle('gpucap:start', (e, o) => startGpuCap(o || {}));
   ipcMain.on('gpucap:stop', () => stopGpuCap());
+  ipcMain.on('activity:start', e => { const wc = e.sender; activity.start(g => { if (!wc.isDestroyed()) wc.send('activity:changed', g); }); });
+  ipcMain.on('activity:stop', () => activity.stop());
   ipcMain.on('sysaudio:stop', () => stopSysAudio());
   ipcMain.on('win:minimize', () => win?.minimize());
   ipcMain.on('win:maximize', () => { if (!win) return; win.isMaximized() ? win.unmaximize() : win.maximize(); });
@@ -399,5 +402,5 @@ app.whenReady().then(() => {
 });
 
 app.on('before-quit', () => { quitting = true; });
-app.on('will-quit', () => { globalShortcut.unregisterAll(); stopSysAudio(); stopGpuCap(); });
+app.on('will-quit', () => { globalShortcut.unregisterAll(); stopSysAudio(); stopGpuCap(); activity.stop(); });
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });

@@ -370,6 +370,20 @@ async function onCallDoc(d) {
   else if (d.status === 'busy') { toast(`${peerName()} ist gerade in einem anderen Anruf.`, 'info'); finish('busy'); }
   else if (d.status === 'ended' || d.status === 'missed') finish('ended');
   else if (d.status === 'left' && d.leftBy !== state.user.uid && !C.alone) peerLeft();
+  else if (d.status === 'moved' && d.moveTo) {
+    // Der andere hat Leute dazugeholt → wir wechseln beide ohne neues Anrufen in den Gruppenanruf
+    const gid = d.moveTo;
+    finish('moved');
+    import('./groups.js').then(m => m.joinGroupCall(gid, { ring: false }));
+  }
+}
+
+// 1:1-Anruf → Gruppenanruf (wird von groups.js aufgerufen)
+export async function moveCallToGroup(gid) {
+  const c = C;
+  if (!c) return;
+  try { await updateDoc(c.ref, { status: 'moved', moveTo: gid, endedAt: serverTimestamp() }); } catch (e) { console.warn('move', e); }
+  if (C === c) finish('moved');
 }
 
 // ---------- Verlassen & wieder beitreten (wie bei Discord) ----------
@@ -594,8 +608,8 @@ function finish(reason) {
   c.audioEl.remove(); c.screenAudioEl.remove();
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
   c.stageEl?.remove();
-  if (c.startedAt && reason !== 'rejoined') snd.leave();
-  if ((c.role === 'caller' || c.alone) && !['error', 'left', 'rejoined'].includes(reason)) {
+  if (c.startedAt && !['rejoined', 'moved'].includes(reason)) snd.leave();
+  if ((c.role === 'caller' || c.alone) && !['error', 'left', 'rejoined', 'moved'].includes(reason)) {
     sendCallLog(c.peer, { missed: !c.startedAt, duration: c.startedAt ? Date.now() - c.startedAt : 0 });
   }
   renderVoicePanel(); emit('call');
@@ -912,6 +926,7 @@ function buildStage() {
       <button class="ctrl" data-c="deaf"></button>
       <button class="ctrl" data-c="cam"></button>
       <button class="ctrl" data-c="screen"></button>
+      <button class="ctrl add" data-c="add-people" title="Freunde in den Anruf holen">${icon('userPlus')}</button>
       <button class="ctrl hang" data-c="hangup" title="Auflegen">${icon('phone')}</button>
     </div>
   </div>`);
@@ -923,6 +938,7 @@ function buildStage() {
     if (c === 'cam') toggleCam();
     if (c === 'screen') openStreamDialog();
     if (c === 'hangup') hangup();
+    if (c === 'add-people' && C) { const peer = C.peer; import('./groups.js').then(m => m.addPeopleFromDM(peer)); }
     if (c === 'fs') toggleFs(C.stageEl);
     if (c === 'tile-fs') toggleFs(e.target.closest('.tile'));
     if (c === 'close-stream' || c === 'watch-stream') {

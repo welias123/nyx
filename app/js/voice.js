@@ -20,6 +20,7 @@ export const voiceChannel = () => (V ? { sid: V.sid, cid: V.cid } : null);
 export const inVoice = () => !!V;
 const micOn = () => !!V && micShouldBeOn() && V.canSpeak;
 const nameOf = uid => (V ? nameIn(V.sid, uid) : profileOf(uid)?.displayName) || V?.parts.get(uid)?.name || '…';
+const roomName = () => (V?.group ? V.group.title() : state.channels.get(V?.sid)?.get(V?.cid)?.name) || 'Sprachkanal';
 const userVol = uid => Number(localStorage.getItem(`nyx.uvol.${uid}`) ?? 100) / 100;
 
 // ================= Wer ist in welchem Sprachkanal (für die Kanalliste) =================
@@ -58,10 +59,12 @@ export function voiceUsersHTML(sid, cid) {
 }
 
 // ================= Beitreten & Verlassen =================
-export async function joinVoice(sid, cid) {
+// opts.group = { gid, title() } → Gruppenanruf statt Server-Sprachkanal
+export async function joinVoice(sid, cid, opts = {}) {
   if (!rtdb) { toast('Sprachkanäle brauchen die Realtime Database („databaseURL“ in firebase-config.js).', 'error', 7000); return false; }
   if (V?.cid === cid) return true;
-  const c = state.channels.get(sid)?.get(cid);
+  const grp = opts.group || null;
+  const c = grp ? null : state.channels.get(sid)?.get(cid);
   const cur = parts.get(cid);
   if (c?.userLimit && cur && cur.size >= c.userLimit && !cur.has(me()) && !can(sid, 'manageChannels')) { toast(`„${c.name}“ ist voll (${c.userLimit} Personen).`, 'warn'); return false; }
   if (inCall()) await hangupIfAny();
@@ -74,7 +77,7 @@ export async function joinVoice(sid, cid) {
     peers: new Map(), parts: new Map(), speaking: new Set(),
     cam: null, screen: null, screenQ: null, screenScale: 1, watching: null,
     unsubs: [], timers: [], joinedAt: Date.now(), gotParts: false,
-    bitrate: (c?.bitrate || 96) * 1000, canSpeak: can(sid, 'speak'), canStream: can(sid, 'stream'),
+    bitrate: (c?.bitrate || 96) * 1000, canSpeak: grp ? true : can(sid, 'speak'), canStream: grp ? true : can(sid, 'stream'), group: grp,
     myRef: ref(rtdb, `voice/${cid}/${me()}`), stats: {},
   };
   const v = V;
@@ -95,7 +98,7 @@ export async function joinVoice(sid, cid) {
   }));
   v.unsubs.push(on('micstate', applyMic), on('audio', () => { applyMic(); applyOutput(); }), on('channels', () => {
     // Nur rausgehen, wenn der Kanal wirklich gelöscht wurde – nicht, wenn die Kanalliste kurz neu lädt
-    const gone = () => { const m = state.channels.get(v.sid); return !!m && m.size > 0 && !m.has(v.cid); };
+    const gone = () => { if (v.group) return false; const m = state.channels.get(v.sid); return !!m && m.size > 0 && !m.has(v.cid); };
     if (V !== v || !gone()) return;
     clearTimeout(v.goneT);
     v.goneT = setTimeout(() => { if (V === v && gone()) { toast('Der Sprachkanal wurde gelöscht.', 'info'); leaveVoice(); } }, 4000);
@@ -449,7 +452,7 @@ function buildStage() {
       <div class="mh-title">${icon('speaker')}<span class="vr-name"></span></div>
       <span class="vr-status"></span>
       <div class="mh-spacer"></div>
-      <button class="icon-btn" data-vr="invite" title="Leute einladen">${icon('userPlus')}</button>
+      <button class="icon-btn" data-vr="invite" title="${V.group ? 'Freunde in den Anruf holen' : 'Leute einladen'}">${icon('userPlus')}</button>
       <button class="icon-btn" data-vr="fs" title="Vollbild">${icon('maximize')}</button>
     </header>
     <div class="vr-body">
@@ -473,14 +476,14 @@ function buildStage() {
     if (a === 'screen') toggleVoiceScreen();
     if (a === 'leave') leaveVoice();
     if (a === 'menu') $('.app-shell')?.classList.toggle('show-sidebar');
-    if (a === 'invite' && V) (await import('./servers.js')).openInviteDialog(V.sid);
+    if (a === 'invite' && V) { if (V.group) (await import('./groups.js')).addPeopleToGroup(V.sid); else (await import('./servers.js')).openInviteDialog(V.sid); }
     if (a === 'fs') toggleFs(V.stageEl);
     const w = e.target.closest('[data-watch]')?.dataset.watch;
     if (w) watchStream(w);
     if (e.target.closest('[data-unwatch]')) stopWatching();
     if (e.target.closest('[data-tfs]')) toggleFs(e.target.closest('.tile'));
     const av = e.target.closest('[data-prof]')?.dataset.prof;
-    if (av && V) (await import('./servers.js')).openMemberProfile(V.sid, av);
+    if (av && V) { if (V.group) (await import('./profile.js')).openProfile(av, {}); else (await import('./servers.js')).openMemberProfile(V.sid, av); }
   });
   V.stageEl.addEventListener('contextmenu', e => {
     const t = e.target.closest('[data-vuser-tile]');
@@ -518,8 +521,8 @@ function setVideo(video, stream) {
 function renderStage() {
   if (!V?.stageEl) return;
   const s = V.stageEl;
-  const c = state.channels.get(V.sid)?.get(V.cid);
-  s.querySelector('.vr-name').textContent = c?.name || 'Sprachkanal';
+  s.querySelector('.vr-name').textContent = roomName();
+  s.classList.toggle('group-room', !!V.group);
   const n = V.parts.size || 1;
   const waiting = [...V.peers.values()].some(p => p.state !== 'connected');
   s.querySelector('.vr-status').innerHTML = `<i class="dot ${waiting ? 'connecting' : 'connected'}"></i>${waiting ? 'Verbinde…' : 'Verbunden'} · ${n} ${n === 1 ? 'Person' : 'Personen'}`;
@@ -616,6 +619,18 @@ function renderNotConnected(main, sid, cid) {
   main.querySelector('[data-act="menu"]').onclick = () => $('.app-shell')?.classList.toggle('show-sidebar');
 }
 
+// Gruppenanruf: Bühne oben im Gruppen-Chat einhängen
+export function attachGroupStage(slot, gid) {
+  if (!V?.group || V.sid !== gid || !V.stageEl) return false;
+  if (V.stageEl.parentElement !== slot) {
+    slot.innerHTML = '';
+    slot.append(V.stageEl);
+    V.stageEl.querySelectorAll('video').forEach(v => v.srcObject && v.play().catch(() => {}));
+  }
+  renderStage();
+  return true;
+}
+
 export function showVoiceRoom(main) {
   if (!V) return;
   main.innerHTML = '';
@@ -692,8 +707,8 @@ async function statsLoop() {
 // Kasten unten in der Seitenleiste ("Sprachverbindung")
 export function renderVoiceRoomPanel(box) {
   if (!V) return;
-  const c = state.channels.get(V.sid)?.get(V.cid);
-  const s = state.servers.get(V.sid);
+  const c = { name: roomName() };
+  const s = V.group ? { name: 'Gruppe' } : state.servers.get(V.sid);
   const waiting = [...V.peers.values()].some(p => p.state !== 'connected');
   box.className = 'voice-panel';
   box.innerHTML = `
@@ -714,7 +729,7 @@ export function renderVoiceRoomPanel(box) {
     if (a === 'leave') leaveVoice();
     if (a === 'cam') toggleVoiceCam();
     if (a === 'screen') toggleVoiceScreen();
-    if (a === 'open' && V) openVoiceChannel(V.sid, V.cid);
+    if (a === 'open' && V) { if (V.group) import('./groups.js').then(m => m.openGroup(V.sid)); else openVoiceChannel(V.sid, V.cid); }
   };
 }
 

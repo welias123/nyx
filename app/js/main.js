@@ -11,6 +11,8 @@ import { $, esc, icon, avatarHTML, PRESENCE, logoSVG, openModal, popover, prompt
 import { desktop } from './desktop.js';
 import { startServers, stopServers, mountServerUI, joinByCode, inviteMenuHTML, sendServerInvite } from './servers.js';
 import { leaveVoice } from './voice.js';
+import { startActivity, stopActivity, activityOf } from './activity.js';
+import { startGroups, stopGroups, openGroup, groupName, groupAvatarHTML, isGroupUnread, groupCallParts, inGroupCall, groupRinging, leaveGroup, joinGroupCall, addPeopleToGroup } from './groups.js';
 
 let subs = [];
 let mounted = false;
@@ -50,8 +52,10 @@ export function mountMain(root, profile) {
   }));
 
   startPresence(state.user.uid);
+  startActivity();
   startFriends();
   startChatsListener();
+  startGroups();
   startCallListener();
   initCallHotkeys();
   startServers();
@@ -67,7 +71,7 @@ export function mountMain(root, profile) {
     on('friends', renderDMList), on('presence', () => { renderDMList(); renderUserPanel(); }),
     on('chats', () => { renderDMList(); updateUnreadBadge(); }), on('typing', renderDMList),
     on('requests', renderBadges), on('call', () => { renderDMList(); renderUserPanel(); renderVoicePanel(); }), on('incoming', renderDMList),
-    on('nav', renderDMList), on('audio', renderUserPanel), on('openChat', uid => openChat(uid)),
+    on('nav', renderDMList), on('audio', renderUserPanel), on('me', renderDMList), on('groups', () => { renderDMList(); updateUnreadBadge(); }), on('voice', renderDMList), on('profiles', renderDMList), on('openChat', uid => openChat(uid)),
     on('showFriends', showFriends),
   );
 
@@ -76,9 +80,29 @@ export function mountMain(root, profile) {
   sb.addEventListener('click', e => {
     const chat = e.target.closest('[data-chat]');
     if (chat) { openChat(chat.dataset.chat); closeMobile(); return; }
+    const grp = e.target.closest('[data-group]');
+    if (grp) { openGroup(grp.dataset.group); closeMobile(); return; }
     if (e.target.closest('[data-nav="friends"]')) { showFriends(); closeMobile(); return; }
   });
   sb.addEventListener('contextmenu', e => {
+    const grp = e.target.closest('[data-group]');
+    if (grp) {
+      e.preventDefault();
+      const gid = grp.dataset.group;
+      const { el: p, close } = popover(grp, `
+        <button class="menu-item" data-g="open">${icon('message')} Öffnen</button>
+        <button class="menu-item" data-g="call">${icon('phone')} ${groupCallParts(gid).size ? 'Anruf beitreten' : 'Gruppenanruf starten'}</button>
+        <button class="menu-item" data-g="add">${icon('userPlus')} Freunde hinzufügen</button>
+        <button class="menu-item danger" data-g="leave">${icon('logout')} Gruppe verlassen</button>`, { side: 'bottom' });
+      p.addEventListener('click', ev => {
+        const g = ev.target.closest('[data-g]')?.dataset.g; if (!g) return; close();
+        if (g === 'open') openGroup(gid);
+        if (g === 'call') joinGroupCall(gid);
+        if (g === 'add') addPeopleToGroup(gid);
+        if (g === 'leave') leaveGroup(gid);
+      });
+      return;
+    }
     const chat = e.target.closest('[data-chat]');
     if (!chat) return;
     e.preventDefault();
@@ -127,6 +151,7 @@ export function showFriends() {
   runCleanup();
   state.view = 'friends';
   state.activeChat = null;
+  state.activeGroup = null;
   renderFriendsView($('#main'));
   emit('nav');
 }
@@ -141,7 +166,8 @@ export async function unmountMain() {
   runCleanup();
   stopServers();
   subs.forEach(u => { try { u(); } catch {} }); subs = [];
-  stopFriends(); stopChatsListener(); stopCallListener();
+  stopFriends(); stopChatsListener(); stopCallListener(); stopGroups();
+  await stopActivity();
   await stopPresence();
   state.friends.clear(); state.friendIds = new Set(); state.chats.clear();
   state.requestsIn = []; state.requestsOut = []; state.activeChat = null;
@@ -164,6 +190,7 @@ function renderBadges() {
 function updateUnreadBadge() {
   let n = 0;
   state.friends.forEach((f, uid) => { if (isUnread(pairId(state.user.uid, uid))) n++; });
+  state.groups?.forEach((g, gid) => { if (isGroupUnread(gid)) n++; });
   document.title = n ? `(${n}) Nyx` : 'Nyx';
   desktop?.win.badge(n);
 }
@@ -176,12 +203,15 @@ function renderDMList() {
     const ca = state.chats.get(pairId(me, a.uid)), cb = state.chats.get(pairId(me, b.uid));
     return (toMs(cb?.lastMessageAt) - toMs(ca?.lastMessageAt)) || (a.displayName || '').localeCompare(b.displayName || '');
   });
-  if (!friends.length) {
+  const groups = [...(state.groups?.entries() || [])].map(([gid, g]) => ({ gid, g, t: toMs(g.lastMessageAt) || toMs(g.createdAt) }));
+  if (!friends.length && !groups.length) {
     box.innerHTML = `<div class="dm-empty">${icon('users')}<p>Noch keine Freunde.<br>Füge jemanden über den Benutzernamen hinzu!</p></div>`;
     return;
   }
   const inCallWith = currentPeer();
-  box.innerHTML = friends.map(f => {
+  const items = [...friends.map(f => ({ f, t: toMs(state.chats.get(pairId(me, f.uid))?.lastMessageAt) })), ...groups].sort((a, b) => b.t - a.t);
+  box.innerHTML = items.map(({ f, gid, g }) => {
+    if (gid) return groupItemHTML(gid, g);
     const pair = pairId(me, f.uid);
     const unread = isUnread(pair);
     const typing = isTypingIn(pair, f.uid);
@@ -190,13 +220,29 @@ function renderDMList() {
       : typing ? '<span class="typing-dots"><i></i><i></i><i></i></span> schreibt…'
       : inCallWith === f.uid ? `${icon('phone')} Im Anruf`
       : rejoinFor(f.uid) ? `${icon('phone')} Anruf läuft noch – beitreten`
+      : activityOf(f) ? `${icon('gamepad')} Spielt <b>${esc(activityOf(f).name)}</b>`
       : esc(f.customStatus || '');
     return `<button class="dm-item ${state.activeChat === f.uid ? 'active' : ''} ${unread ? 'unread' : ''} ${ringing ? 'ringing' : ''}" data-chat="${f.uid}">
       ${avatarHTML(f, 34, { status: true })}
-      <span class="dm-txt"><span class="dm-name">${esc(f.displayName)}</span>${sub ? `<span class="dm-sub ${ringing ? 'ringing-sub' : typing || inCallWith === f.uid ? 'accent' : ''}">${sub}</span>` : ''}</span>
+      <span class="dm-txt"><span class="dm-name">${esc(f.displayName)}</span>${sub ? `<span class="dm-sub ${ringing ? 'ringing-sub' : typing || inCallWith === f.uid ? 'accent' : ''} ${!ringing && !typing && inCallWith !== f.uid && activityOf(f) ? 'playing' : ''}">${sub}</span>` : ''}</span>
       ${unread ? '<span class="dm-dot"></span>' : ''}
     </button>`;
   }).join('');
+}
+
+function groupItemHTML(gid, g) {
+  const unread = isGroupUnread(gid);
+  const parts = groupCallParts(gid);
+  const ringing = groupRinging(gid);
+  const sub = ringing ? `${icon('phone')} Holt dich in den Anruf…`
+    : inGroupCall(gid) ? `${icon('phone')} Im Gruppenanruf`
+    : parts.size ? `${icon('speaker')} Anruf läuft · ${parts.size}`
+    : `${g.members.length} Mitglieder`;
+  return `<button class="dm-item group ${state.view === 'group' && state.activeGroup === gid ? 'active' : ''} ${unread ? 'unread' : ''} ${ringing ? 'ringing' : ''}" data-group="${gid}">
+    ${groupAvatarHTML(g, 34)}
+    <span class="dm-txt"><span class="dm-name">${esc(groupName(g))}</span><span class="dm-sub ${ringing ? 'ringing-sub' : parts.size ? 'accent' : ''}">${sub}</span></span>
+    ${unread ? '<span class="dm-dot"></span>' : ''}
+  </button>`;
 }
 
 function renderUserPanel() {
@@ -207,7 +253,7 @@ function renderUserPanel() {
   box.innerHTML = `
     <button class="up-me" id="up-me" title="Status &amp; Profil">
       ${avatarHTML(me, 34, { status: true })}
-      <span class="up-names"><b>${esc(me.displayName)}</b><small>${esc(me.customStatus || PRESENCE[p]?.label || '')}</small></span>
+      <span class="up-names"><b>${esc(me.displayName)}</b><small>${activityOf(me) && p !== 'invisible' ? `🎮 ${esc(activityOf(me).name)}` : esc(me.customStatus || PRESENCE[p]?.label || '')}</small></span>
     </button>
     <div class="up-btns">
       <button class="icon-btn ${callState.muted ? 'off' : ''}" id="up-mic" title="${callState.muted ? 'Stummschaltung aufheben' : 'Stummschalten'} (Strg+Umschalt+M)">${icon(callState.muted ? 'micOff' : 'mic')}</button>

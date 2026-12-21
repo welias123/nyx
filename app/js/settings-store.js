@@ -31,6 +31,8 @@ export const DEFAULTS = {
   particles: true,
   animations: true,
   compact: false,
+  // Privatsphäre
+  shareActivity: true,
 };
 
 function load() {

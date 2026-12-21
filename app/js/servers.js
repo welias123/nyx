@@ -5,7 +5,7 @@ import {
 } from './firebase.js';
 import { state, emit, on, pairId, runCleanup, setCleanup } from './state.js';
 import { watchPresence, unwatchPresence, setChannelTyping, watchChannelTyping } from './presence.js';
-import { renderMessages, messageAction, openEmojiPicker, isUnread, sendMessage } from './chat.js';
+import { renderMessages, messageAction, openEmojiPicker, isUnread, sendMessage, openPins } from './chat.js';
 import { openProfile, mediaField } from './profile.js';
 import { settings } from './settings-store.js';
 import * as snd from './sounds.js';
@@ -16,6 +16,7 @@ import {
 import { desktop } from './desktop.js';
 import { inviteUrl, parseInvite } from './links.js';
 import { joinVoice, leaveVoice, voiceChannel, voiceUsersHTML, watchVoiceChannels, showVoiceRoom } from './voice.js';
+import { activityOf } from './activity.js';
 
 // ================= Rechte =================
 export const PERMS = [
@@ -574,6 +575,7 @@ export function openTextChannel(sid, cid) {
           <div class="mh-spacer"></div>
           ${c.slowmode ? `<span class="slow-pill" title="Slowmode">⏱ ${c.slowmode}s</span>` : ''}
           ${can(sid, 'invite') ? `<button class="icon-btn" data-act="invite" title="Leute einladen">${icon('userPlus')}</button>` : ''}
+          <button class="icon-btn" data-act="pins" title="Angepinnte Nachrichten">${icon('pin')}</button>
           <button class="icon-btn ${showMembers ? 'active' : ''}" data-act="toggle-members" title="Mitgliederliste">${icon('users')}</button>
         </header>
         <div class="messages" id="messages">
@@ -605,6 +607,7 @@ export function openTextChannel(sid, cid) {
     nameOf: a => nameIn(sid, a.uid),
     colorOf: uid => topColor(sid, uid),
     canDelete: m => m.from === me() || can(sid, 'manageMessages'),
+    canPin: () => can(sid, 'manageMessages'),
     isMentioned: text => mentionsMe(text),
     mentions: name => {
       if (name === 'everyone' || name === 'here') return { label: name, me: true };
@@ -703,6 +706,7 @@ export function openTextChannel(sid, cid) {
       localStorage.setItem('nyx.showMembers', onp ? '1' : '0');
       return;
     }
+    if (e.target.closest('[data-act="pins"]')) { openPins(e.target.closest('[data-act]'), collection(db, 'servers', sid, 'channels', c.id, 'messages'), opts); return; }
     if (await messageAction(e, { msgs: channelMsgs, msgRef: id => doc(db, 'servers', sid, 'channels', c.id, 'messages', id), form, input, nameOf: uid => nameIn(sid, uid) })) return;
     const av = e.target.closest('[data-uid-av]');
     if (av && !e.target.closest('#member-side')) openMemberProfile(sid, av.dataset.uidAv);
@@ -816,7 +820,7 @@ function memberListHTML(sid) {
     return `<button class="ml-item ${st === 'offline' ? 'off' : ''}" data-member="${uid}">
       ${avatarHTML(p, 34, { status: true })}
       <span class="ml-txt"><span class="ml-name" ${color ? `style="color:${color}"` : ''}>${esc(nameIn(sid, uid))}${s.ownerId === uid ? `<i class="crown" title="Server-Besitzer">${icon('crown')}</i>` : ''}</span>
-        ${p.customStatus && st !== 'offline' ? `<span class="ml-sub">${esc(p.customStatus)}</span>` : ''}</span>
+        ${activityOf(p) ? `<span class="ml-sub playing">🎮 Spielt <b>${esc(activityOf(p).name)}</b></span>` : p.customStatus && st !== 'offline' ? `<span class="ml-sub">${esc(p.customStatus)}</span>` : ''}</span>
     </button>`;
   };
   let html = '';

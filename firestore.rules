@@ -21,6 +21,27 @@ service cloud.firestore {
       let c = get(/databases/$(database)/documents/calls/$(callId)).data;
       return c.caller == request.auth.uid || c.callee == request.auth.uid;
     }
+    // Reaktionen: jeder darf nur seine eigenen Emojis ändern (reactions.<uid> = Liste)
+    function myReaction() {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['reactions'])
+        && request.resource.data.reactions is map
+        && request.resource.data.reactions.diff(resource.data.get('reactions', {})).affectedKeys().hasOnly([request.auth.uid])
+        && (!(request.auth.uid in request.resource.data.reactions)
+          || (request.resource.data.reactions[request.auth.uid] is list && request.resource.data.reactions[request.auth.uid].size() <= 10));
+    }
+    // Anpinnen / lösen
+    function pinChange() {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['pinned', 'pinnedBy', 'pinnedAt'])
+        && request.resource.data.pinned is bool
+        && request.resource.data.pinnedBy == request.auth.uid;
+    }
+    function textEdit() {
+      return resource.data.from == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['text', 'editedAt'])
+        && request.resource.data.text is string
+        && request.resource.data.text.size() > 0
+        && request.resource.data.text.size() <= 2000;
+    }
 
     // ---------- Profile ----------
     match /users/{uid} {
@@ -84,13 +105,10 @@ service cloud.firestore {
           && request.resource.data.text.size() <= 2000
           && exists(/databases/$(database)/documents/friendships/$(chatId));
         allow delete: if signedIn() && resource.data.from == me();
-        // Eigene Nachrichten bearbeiten
+        // Eigene Nachrichten bearbeiten, Reaktionen, Anpinnen
         allow update: if signedIn()
-          && resource.data.from == me()
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['text', 'editedAt'])
-          && request.resource.data.text is string
-          && request.resource.data.text.size() > 0
-          && request.resource.data.text.size() <= 2000;
+          && me() in chatId.split('_')
+          && (textEdit() || myReaction() || pinChange());
       }
     }
 
@@ -229,12 +247,10 @@ service cloud.firestore {
             && (request.resource.data.text.size() > 0 || request.resource.data.get('type', '') == 'join')
             && hasPerm(sid, 'sendMessages')
             && canSeeChannel(sid, cid);
-          allow update: if isMember(sid)
-            && resource.data.from == me()
-            && changed().hasOnly(['text', 'editedAt'])
-            && request.resource.data.text is string
-            && request.resource.data.text.size() > 0
-            && request.resource.data.text.size() <= 2000;
+          allow update: if isMember(sid) && (
+            textEdit()
+            || (myReaction() && canSeeChannel(sid, cid))
+            || (pinChange() && hasPerm(sid, 'manageMessages')));
           allow delete: if isMember(sid) && (resource.data.from == me() || hasPerm(sid, 'manageMessages'));
         }
       }
@@ -271,6 +287,72 @@ service cloud.firestore {
         && !exists(memPath(resource.data.serverId, me()))
         && existsAfter(memPath(resource.data.serverId, me()));
       allow delete: if signedIn() && (resource.data.createdBy == me() || hasPerm(resource.data.serverId, 'manageServer'));
+    }
+
+    // =====================================================================
+    // Gruppen-Chats (3–10 Leute, nur Freunde können hinzugefügt werden)
+    // =====================================================================
+    function grpPath(gid) { return /databases/$(database)/documents/groups/$(gid); }
+    // Neue Leute in der Liste ab Position n müssen meine Freunde sein
+    function friendAt(l, n, i) { return l.size() <= i || i < n || areFriends(me(), l[i]); }
+    function newAreFriends(l, n) {
+      return friendAt(l, n, 1) && friendAt(l, n, 2) && friendAt(l, n, 3) && friendAt(l, n, 4) && friendAt(l, n, 5)
+        && friendAt(l, n, 6) && friendAt(l, n, 7) && friendAt(l, n, 8) && friendAt(l, n, 9);
+    }
+    function okRing() {
+      return !('ring' in request.resource.data) || request.resource.data.ring == resource.data.get('ring', null)
+        || (request.resource.data.ring.by == me() && request.resource.data.ring.uids is list && request.resource.data.ring.uids.size() <= 10);
+    }
+
+    match /groups/{gid} {
+      allow read: if signedIn() && me() in resource.data.members;
+      allow create: if signedIn()
+        && request.resource.data.owner == me()
+        && request.resource.data.members is list
+        && request.resource.data.members.size() >= 2
+        && request.resource.data.members.size() <= 10
+        && request.resource.data.members[0] == me()
+        && request.resource.data.members.toSet().size() == request.resource.data.members.size()
+        && (request.resource.data.get('name', null) == null || okName(request.resource.data.name, 50))
+        && (!('ring' in request.resource.data) || request.resource.data.ring.by == me())
+        && newAreFriends(request.resource.data.members, 1);
+      allow update: if signedIn() && me() in resource.data.members && (
+        // Freunde hinzufügen (hinten anhängen, höchstens 10) – optional gleich in den Anruf holen
+        (changed().hasOnly(['members', 'ring'])
+          && request.resource.data.members.size() > resource.data.members.size()
+          && request.resource.data.members.size() <= 10
+          && request.resource.data.members[0:resource.data.members.size()] == resource.data.members
+          && request.resource.data.members.toSet().size() == request.resource.data.members.size()
+          && okRing()
+          && newAreFriends(request.resource.data.members, resource.data.members.size()))
+        // Gruppe verlassen (nur sich selbst entfernen; Ersteller-Rolle geht weiter)
+        || (changed().hasOnly(['members', 'owner'])
+          && request.resource.data.members.size() == resource.data.members.size() - 1
+          && request.resource.data.members.toSet() == resource.data.members.toSet().difference([me()].toSet())
+          && (request.resource.data.owner == resource.data.owner || resource.data.owner == me())
+          && request.resource.data.owner in request.resource.data.members)
+        // Umbenennen
+        || (changed().hasOnly(['name']) && (request.resource.data.name == null || okName(request.resource.data.name, 50)))
+        // Letzte Nachricht
+        || (changed().hasOnly(['lastMessageAt', 'lastFrom', 'lastText']) && request.resource.data.lastFrom == me())
+        // Gruppenanruf: andere anklingeln
+        || (changed().hasOnly(['ring']) && okRing())
+      );
+      allow delete: if signedIn() && resource.data.members == [me()];
+
+      match /messages/{mid} {
+        allow read: if signedIn() && me() in get(grpPath(gid)).data.members;
+        allow create: if signedIn()
+          && request.resource.data.from == me()
+          && request.resource.data.text is string
+          && request.resource.data.text.size() <= 2000
+          && (request.resource.data.text.size() > 0 || request.resource.data.get('type', '') in ['gcreate', 'gadd', 'gleave', 'gcall'])
+          && (me() in getAfter(grpPath(gid)).data.members
+            || (request.resource.data.get('type', '') == 'gleave' && me() in get(grpPath(gid)).data.members));
+        allow update: if signedIn() && me() in get(grpPath(gid)).data.members
+          && (textEdit() || myReaction() || pinChange());
+        allow delete: if signedIn() && resource.data.from == me();
+      }
     }
 
     // ---------- Meine Serverliste (Reihenfolge in der Serverleiste) ----------
