@@ -15,6 +15,7 @@ const cfg = emulator
 export const configured = emulator || (filled(cfg.apiKey) && filled(cfg.projectId));
 export const app = configured ? initializeApp(cfg) : null;
 export const auth = configured ? getAuth(app) : null;
+if (auth) auth.languageCode = 'de'; // E-Mails von Firebase auf Deutsch
 export const db = configured ? getFirestore(app) : null;
 export const rtdb = configured && filled(cfg.databaseURL) ? getDatabase(app) : null;
 
@@ -26,7 +27,7 @@ if (emulator) {
 
 export {
   onAuthStateChanged, createUserWithEmailAndPassword, signInWithEmailAndPassword,
-  signOut, sendPasswordResetEmail
+  signOut, sendPasswordResetEmail, sendEmailVerification, reload
 } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js';
 
 export {

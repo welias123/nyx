@@ -1,4 +1,4 @@
-import { auth, createUserWithEmailAndPassword, signInWithEmailAndPassword, sendPasswordResetEmail } from './firebase.js';
+import { auth, createUserWithEmailAndPassword, signInWithEmailAndPassword, sendPasswordResetEmail, sendEmailVerification } from './firebase.js';
 import { esc, icon, toast, logoSVG } from './ui.js';
 
 const ERR = {
@@ -81,7 +81,13 @@ export function renderAuth(root) {
     submit.disabled = true; submit.classList.add('loading');
     try {
       if (mode === 'login') await signInWithEmailAndPassword(auth, email, pw);
-      else await createUserWithEmailAndPassword(auth, email, pw);
+      else {
+        const cred = await createUserWithEmailAndPassword(auth, email, pw);
+        // Willkommens-Mail (mit Bestätigungs-Link) – kommt von "Nyx"
+        sendEmailVerification(cred.user)
+          .then(() => toast(`Willkommen bei Nyx! 📬 Wir haben dir eine Mail an ${email} geschickt.`, 'success', 6000))
+          .catch(() => {});
+      }
       // weiter geht's automatisch über onAuthStateChanged
     } catch (ex) {
       err.textContent = authError(ex);

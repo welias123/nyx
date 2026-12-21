@@ -1,5 +1,5 @@
 // Einstellungen (Vollbild-Overlay wie bei Discord)
-import { auth, sendPasswordResetEmail } from './firebase.js';
+import { auth, sendPasswordResetEmail, sendEmailVerification, reload } from './firebase.js';
 import { state } from './state.js';
 import { settings, setSetting, DEFAULTS } from './settings-store.js';
 import { RINGTONES, MESSAGE_TONES, previewRingtone, previewMessageTone, applySink } from './sounds.js';
@@ -119,7 +119,7 @@ const RENDER = {
         <div class="acc-rows">
           <div class="acc-row"><div><small>ANZEIGENAME</small><b>${esc(me.displayName)}</b></div></div>
           <div class="acc-row"><div><small>BENUTZERNAME</small><b>@${esc(me.username)}</b></div><button class="btn ghost sm" data-copy="${esc(me.username)}">${icon('copy')} Kopieren</button></div>
-          <div class="acc-row"><div><small>E-MAIL</small><b>${esc(state.user.email)}</b></div></div>
+          <div class="acc-row"><div><small>E-MAIL</small><b>${esc(state.user.email)} <span class="mail-badge" id="mail-badge"></span></b></div><button class="btn ghost sm" id="mail-verify" hidden>${icon('send')} Bestätigungs-Mail senden</button></div>
         </div>
       </div>
       <h3>Passwort &amp; Sicherheit</h3>
@@ -127,6 +127,22 @@ const RENDER = {
       <button class="btn ghost" id="pw-reset">${icon('shield')} Passwort ändern</button>`;
     root.querySelector('[data-go]').onclick = () => open.go('profile');
     root.querySelector('[data-copy]').onclick = e => copyText(e.currentTarget.dataset.copy);
+    // E-Mail bestätigt? (nach Klick auf den Link in der Willkommens-Mail)
+    const badge = root.querySelector('#mail-badge'), vbtn = root.querySelector('#mail-verify');
+    const showMail = () => {
+      const ok = !!auth.currentUser?.emailVerified;
+      badge.className = `mail-badge ${ok ? 'ok' : 'warn'}`;
+      badge.textContent = ok ? '✓ Bestätigt' : 'Nicht bestätigt';
+      vbtn.hidden = ok;
+    };
+    showMail();
+    if (auth.currentUser && !auth.currentUser.emailVerified) reload(auth.currentUser).then(showMail).catch(() => {});
+    vbtn.onclick = async () => {
+      vbtn.disabled = true;
+      try { await sendEmailVerification(auth.currentUser); toast(`Mail an ${state.user.email} gesendet – schau auch im Spam-Ordner nach.`, 'success', 5000); }
+      catch (e) { toast(e.code === 'auth/too-many-requests' ? 'Zu viele Versuche – probier es in ein paar Minuten nochmal.' : e.message, 'error'); }
+      setTimeout(() => { vbtn.disabled = false; }, 30000);
+    };
     root.querySelector('#pw-reset').onclick = async () => {
       try { await sendPasswordResetEmail(auth, state.user.email); toast(`E-Mail an ${state.user.email} gesendet.`, 'success'); }
       catch (e) { toast(e.message, 'error'); }
