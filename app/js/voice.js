@@ -5,7 +5,7 @@ import { rtdb, ref, onValue, set, remove, onDisconnect, push, rtdbUpdate, emulat
 import { iceServers } from './firebase-config.js';
 import { state, emit, on, setCleanup } from './state.js';
 import { settings, onSetting } from './settings-store.js';
-import { callState, getMic, level, micShouldBeOn, setEncoding, preferH264, boostSdp, openStreamPicker, fpsTxt, newBwGuard, guardScreenBitrate, guardNote, smoothReceiver, screenIsStill, inCall, hangupIfAny, toggleMute, toggleDeaf } from './call.js';
+import { callState, getMic, level, micShouldBeOn, setEncoding, preferH264, boostSdp, openStreamPicker, fpsTxt, newBwGuard, guardScreenBitrate, guardNote, smoothReceiver, screenIsStill, streamLogRecv, streamLogSend, senderLimit, slimNote, inCall, hangupIfAny, toggleMute, toggleDeaf } from './call.js';
 import { can, profileOf, nameIn, ensureProfile, openVoiceChannel } from './servers.js';
 import * as snd from './sounds.js';
 import { $, el, esc, icon, toast, avatarHTML, fmtDuration, volumeMenu, callFullscreen, toggleSideChat } from './ui.js';
@@ -116,6 +116,7 @@ function entry() {
     sid: V.sid, sess: V.sess, name: state.me?.displayName || '', t: V.joinedAt,
     mic: micOn(), deaf: callState.deaf, cam: !!V.cam, screen: !!V.screen,
     q: V.screen ? `${V.screenQ.label} · ${V.screenQ.fps} FPS` : null, watch: V.watching || null, still: V.screen ? !!V.screenStill : false,
+    slim: V.screen ? V.screenSlim || 'ok' : null,
   };
 }
 let pushT = 0;
@@ -669,16 +670,18 @@ async function statsLoop() {
   try {
     for (const p of v.peers.values()) {
       if (!p.pc || p.state !== 'connected') continue;
-      (await p.pc.getStats()).forEach(r => { if (r.type === 'candidate-pair' && r.nominated && r.state === 'succeeded' && r.currentRoundTripTime != null) rtts.push(r.currentRoundTripTime * 1000); });
+      const all = await p.pc.getStats();
+      all.forEach(r => { if (r.type === 'candidate-pair' && r.nominated && r.state === 'succeeded' && r.currentRoundTripTime != null) rtts.push(r.currentRoundTripTime * 1000); });
       if (v.watching === p.uid) {
         const rep = await p.tx[2].receiver.getStats();
         rep.forEach(r => {
           if (r.type !== 'inbound-rtp' || r.kind !== 'video') return;
           const s = fmt(r, 'in', 'bytesReceived', p.stats);
           const box = v.tiles.get(`w:${p.uid}`)?.querySelector('.stream-stats');
-          if (box) box.textContent = s.w ? `${s.w}×${s.h} · ${fpsTxt(s.fps, s.mbps, v.parts.get(p.uid)?.still)}${codec(rep, r, r.powerEfficientDecoder)}` : 'Warte auf Bild…';
+          if (box) box.textContent = s.w ? `${s.w}×${s.h} · ${fpsTxt(s.fps, s.mbps, v.parts.get(p.uid)?.still)}${codec(rep, r, r.powerEfficientDecoder)}${slimNote(v.parts.get(p.uid)?.slim)}` : 'Warte auf Bild…';
         });
-      }
+        streamLogRecv(p.recvLog ||= {}, 'Lobby', rep, all, v.tiles.get(`w:${p.uid}`)?.querySelector('video'), `sender=${v.parts.get(p.uid)?.slim || '?'}${v.parts.get(p.uid)?.still ? ' still' : ''}`);
+      } else p.recvLog = null;
     }
     if (v.screen) {
       // Jede Verbindung zu einem Zuschauer bekommt ihre eigene Bitrate-Anpassung
@@ -696,6 +699,10 @@ async function statsLoop() {
           if (still !== v.screenStill) { v.screenStill = still; pushEntry(); }
           box.textContent = `${viewers} ${viewers === 1 ? 'Zuschauer' : 'Zuschauer'} · ${s.w ? `${s.w}×${s.h} · ${fpsTxt(s.fps, s.mbps, still)}${codec(rep, r, r.powerEfficientEncoder)}${lim}${guardNote(p.bwGuard, v.screenQ)}` : 'Startet…'}`;
         });
+        const trk = v.screen.getVideoTracks()[0];
+        const sl = senderLimit(v.slimSt ||= {}, rep, trk, v.screenQ.fps);
+        if (sl !== v.screenSlim) { v.screenSlim = sl; pushEntry(); }
+        streamLogSend(p.sendLog ||= {}, 'Lobby', rep, trk, viewers + ' Zuschauer');
       } else if (box) box.textContent = 'Noch niemand schaut zu';
     }
   } catch {}

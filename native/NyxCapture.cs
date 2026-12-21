@@ -80,6 +80,8 @@ namespace Nyx
                 log += " " + pid + "=" + st.ToString("X");
                 if (st >= 0) { lock (prioLock) boosted.Add(h); } else CloseHandle(h);
             }
+            // Alle 2 s erneuern – falls ein anderer Nyx-Helfer beim Beenden den Vorrang zurückgesetzt hat
+            new Thread(() => { while (true) { Thread.Sleep(2000); lock (prioLock) { if (restored) return; foreach (IntPtr h in boosted) D3DKMTSetProcessSchedulingPriorityClass(h, 4); } } }) { IsBackground = true }.Start();
             return log;
         }
         static void Restore()

@@ -45,9 +45,17 @@ app.setAppUserModelId(app.isPackaged ? 'app.nyx.desktop' : 'app.nyx.desktop.dev'
 // Für flüssiges Streaming: kein Drosseln, wenn das Fenster im Hintergrund ist
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
 app.commandLine.appendSwitch('disable-background-timer-throttling');
-// Grafikkarten-Encoder (NVENC/AMF/QuickSync) regeln die Bitrate selbst – wie bei Discord/OBS.
-// Chromiums eigene Software-Steuerung dafür hielt die Bitrate bei viel Bewegung zu niedrig (QP 50+ = Pixelbrei).
-app.commandLine.appendSwitch('disable-features', 'MediaFoundationUseSoftwareRateCtrl,MediaFoundationUseSWBRCForH264Camera,MediaFoundationUseSWBRCForH264Desktop');
+// (1.3.8 hatte hier die Bitratensteuerung an NVENC/AMF übergeben – damit ließ der Encoder aber Bilder aus
+//  (44–56 statt 60 FPS). Chromiums eigene Steuerung liefert gleichmäßige 60 FPS, darum bleibt sie.)
+
+// ---- Start-Einstellungen (wirken erst nach einem Neustart): userData/start-flags.json ----
+const flagsFile = () => path.join(app.getPath('userData'), 'start-flags.json');
+function readStartFlags() { try { return JSON.parse(fs.readFileSync(flagsFile(), 'utf8')) || {}; } catch { return {}; } }
+const startFlags = readStartFlags();
+// Streams von Freunden über den PROZESSOR dekodieren (Standard). Grund: Läuft nebenbei ein Spiel, ist die
+// Grafikkarte voll und ihr Video-Dekoder kommt nicht hinterher -> Bilder werden weggeworfen, das Bild stockt
+// und muss ständig neu angefordert werden. Gemessen mit Spiel-Last: Grafikkarte 9–47 von 60 Bildern, Prozessor 60 von 60.
+if (!startFlags.hwDecode) app.commandLine.appendSwitch('disable-accelerated-video-decode');
 
 // Eigenes Protokoll nyx:// – lädt die App-Dateien wie eine echte Webseite (für Module, IndexedDB usw.)
 protocol.registerSchemesAsPrivileged([{
@@ -185,6 +193,15 @@ function stopGpuCap() {
   g.cp.once('exit', () => clearTimeout(t));
   try { g.server.close(); } catch {}
 }
+// ---- Stream-Protokoll: %APPDATA%\Nyx\stream-log.txt (bleibt auf diesem PC) ----
+let logChecks = 0;
+function appendStreamLog(s) {
+  if (typeof s !== 'string' || !s || s.length > 50000) return;
+  const f = path.join(app.getPath('userData'), 'stream-log.txt');
+  if (++logChecks % 30 === 1) { try { if (fs.statSync(f).size > 3e6) fs.renameSync(f, f.replace(/\.txt$/, '-alt.txt')); } catch {} }
+  fs.appendFile(f, s + '\n', () => {});
+}
+
 function startGpuCap(o, wc) {
   stopGpuCap();
   const exe = helperExe('NyxCapture.exe');
@@ -255,6 +272,14 @@ function setupIpc() {
   ipcMain.handle('sysaudio:start', e => startSysAudio(e.sender));
   ipcMain.handle('gpucap:start', (e, o) => startGpuCap(o || {}, e.sender));
   ipcMain.on('gpucap:stop', () => stopGpuCap());
+  ipcMain.on('streamlog:write', (e, s) => appendStreamLog(s));
+  ipcMain.handle('flags:get', () => ({ saved: readStartFlags(), active: startFlags }));
+  ipcMain.handle('flags:set', (e, k, v) => {
+    if (!['hwDecode'].includes(k)) return false;
+    const f = readStartFlags(); f[k] = !!v;
+    try { fs.writeFileSync(flagsFile(), JSON.stringify(f)); return true; } catch { return false; }
+  });
+  ipcMain.on('app:restart', () => { app.relaunch(); app.quit(); });
   ipcMain.on('activity:start', e => { const wc = e.sender; activity.start(g => { if (!wc.isDestroyed()) wc.send('activity:changed', g); }); });
   ipcMain.on('activity:stop', () => activity.stop());
   ipcMain.on('sysaudio:stop', () => stopSysAudio());

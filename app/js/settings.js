@@ -378,6 +378,10 @@ const RENDER = {
       <div class="note" id="s-info"></div>
       ${toggleRow('streamAudio', 'Ton übertragen', 'Spiel- &amp; PC-Sound mitsenden (bei ganzem Bildschirm)')}
       ${toggleRow('showStats', 'Stream-Infos anzeigen', 'Auflösung, FPS und Bitrate unten im Stream')}
+      <h3>Zuschauen</h3>
+      <label class="toggle-row"><span><b>Streams über die Grafikkarte dekodieren</b><small class="muted">Aus (empfohlen): Streams deiner Freunde laufen flüssig, auch wenn du nebenbei zockst. Nur einschalten, wenn dein Prozessor sehr schwach ist.</small></span>
+        <input type="checkbox" class="switch" id="s-hwdec" disabled></label>
+      <div class="note" id="s-hwdec-note" hidden></div>
       <h3>Gut zu wissen</h3>
       <ul class="tips">
         <li>Für <b>1440p mit 60 FPS</b> brauchst du ungefähr <b>15 Mbit/s Upload</b> – und dein Freund genauso viel Download.</li>
@@ -386,6 +390,17 @@ const RENDER = {
         <li>Mit „Ton übertragen“ nimmt Windows den <b>ganzen PC-Sound</b> auf. Dein Freund hört sich dabei evtl. leise selbst – dann den Ton aus- oder dessen Lautstärke im Stream runterdrehen.</li>
       </ul>`;
     bindSettings(root);
+    const hw = root.querySelector('#s-hwdec'), hwNote = root.querySelector('#s-hwdec-note'), sf = window.nyx?.startFlags;
+    if (sf) {
+      const showNote = (saved, active) => {
+        hwNote.hidden = !!saved.hwDecode === !!active.hwDecode;
+        hwNote.innerHTML = `${icon('zap')}<span>Wird nach einem Neustart von Nyx aktiv.</span> <button class="btn ghost sm" id="s-restart">Jetzt neu starten</button>`;
+        hwNote.querySelector('#s-restart').onclick = () => sf.restart();
+      };
+      sf.get().then(({ saved, active }) => { hw.checked = !!saved.hwDecode; hw.disabled = false; showNote(saved, active);
+        hw.onchange = async () => { await sf.set('hwDecode', hw.checked); const r = await sf.get(); showNote(r.saved, r.active); };
+      });
+    }
     const info = root.querySelector('#s-info');
     const upd = () => { const q = qualityOf(); info.innerHTML = `${icon('zap')}<span>Aktuell: <b>${q.label}${q.sub ? ' (' + q.sub + ')' : ''} · ${q.fps} FPS</b> mit bis zu <b>${(q.br / 1e6).toFixed(0)} Mbit/s</b>. Dafür brauchst du ca. <b>${uploadNeed(q)} Mbit/s Upload</b>.</span>`; };
     root.querySelector('#s-res').onclick = e => { const b = e.target.closest('[data-r]'); if (!b) return; setSetting('streamRes', b.dataset.r); root.querySelectorAll('[data-r]').forEach(x => x.classList.toggle('active', x === b)); upd(); };

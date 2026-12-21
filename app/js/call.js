@@ -227,6 +227,7 @@ function sendState() {
   C.dc.send(JSON.stringify({
     t: 'state', mic: micShouldBeOn(), deaf: callState.deaf, cam: !!C.cam, screen: !!C.screen,
     q: C.screen ? `${C.screenQ.label} · ${C.screenQ.fps} FPS` : null, still: C.screen ? !!C.screenStill : false,
+    slim: C.screen ? C.screenSlim || 'ok' : null,
   }));
 }
 
@@ -340,9 +341,80 @@ export async function guardScreenBitrate(sender, q, g) {
 }
 export const guardNote = (g, q) => g && q && g.cap < q.br * 0.95 ? ` · an Upload angepasst (${Math.round(g.cap / 1e6)} Mbit/s)` : '';
 // Zuschauer: kleiner Puffer (~0,12 s) fängt kurze Internet-Schwankungen ab, statt dass das Bild hakt
+// Zuschauen: 0,3 s Puffer (Discord-Streams laufen ähnlich verzögert). In der Zeit kommen verlorene Pakete
+// nochmal an, BEVOR das Bild sie braucht – sonst stockt das Bild bei jedem kleinen Aussetzer der Leitung.
+const STREAM_BUFFER_MS = 300;
 export function smoothReceiver(rcv) {
-  try { if (!rcv) return; if ('jitterBufferTarget' in rcv) rcv.jitterBufferTarget = 120; else if ('playoutDelayHint' in rcv) rcv.playoutDelayHint = 0.12; } catch {}
+  try { if (!rcv) return; if ('jitterBufferTarget' in rcv) rcv.jitterBufferTarget = STREAM_BUFFER_MS; else if ('playoutDelayHint' in rcv) rcv.playoutDelayHint = STREAM_BUFFER_MS / 1000; } catch {}
 }
+// ---- Stream-Protokoll (liegt nur auf diesem PC: %APPDATA%\Nyx\stream-log.txt) ----
+// Zeigt bei Rucklern, WO es hakt: Leitung (Verlust/Nachsenden), PC des Streamers oder der eigene PC (Anzeige).
+const logBuf = []; let logT = 0;
+function logLine(s) {
+  logBuf.push(s);
+  if (Date.now() - logT > 2000 && desktop?.streamlog) { logT = Date.now(); desktop.streamlog.write(logBuf.splice(0).join('\n')); }
+}
+const hhmmss = () => new Date().toTimeString().slice(0, 8);
+// Wie gleichmäßig kommen die Bilder wirklich auf den Bildschirm? (größte Lücke zwischen zwei angezeigten Bildern)
+function watchRender(video, st) {
+  if (!video?.requestVideoFrameCallback || st.vid === video) return;
+  st.vid = video; st.vr = { n: 0, gap: 0, last: 0 };
+  const cb = now => { if (st.vid !== video) return; const r = st.vr; if (r.last) r.gap = Math.max(r.gap, now - r.last); r.last = now; r.n++; video.requestVideoFrameCallback(cb); };
+  video.requestVideoFrameCallback(cb);
+}
+export function streamLogRecv(st, tag, rep, pcRep, video, extra = '') {
+  let i; rep.forEach(r => { if (r.type === 'inbound-rtp' && r.kind === 'video') i = r; });
+  if (!i) return;
+  watchRender(video, st);
+  let cp; pcRep?.forEach(r => { if (r.type === 'candidate-pair' && r.nominated && r.state === 'succeeded') cp = r; });
+  const lc = cp && pcRep.get(cp.localCandidateId), rc = cp && pcRep.get(cp.remoteCandidateId);
+  if (!st.started) { st.started = true; logLine(`--- ${new Date().toLocaleString('de-DE')} · Zuschauen (${tag})`); }
+  const p = st.prev; st.prev = i;
+  if (!p) return;
+  const dt = (i.timestamp - p.timestamp) / 1000; if (dt <= 0) return;
+  const d = k => (i[k] || 0) - (p[k] || 0);
+  const r = st.vr || { n: 0, gap: 0 }, fr = d('framesDecoded');
+  logLine([hhmmss(), tag, `${i.frameWidth || 0}x${i.frameHeight || 0}`, `${(d('bytesReceived') * 8 / dt / 1e6).toFixed(1)}M`,
+    `empf=${Math.round(d('framesReceived') / dt)} dek=${Math.round(fr / dt)} angez=${Math.round(r.n / dt)} lücke=${Math.round(r.gap)}ms weg=${d('framesDropped')}`,
+    `stock=${d('freezeCount')}x/${Math.round(d('totalFreezesDuration') * 1000)}ms`,
+    `verl=${d('packetsLost')}/${d('packetsReceived')} nack=${d('nackCount')} pli=${d('pliCount')} key=${d('keyFramesDecoded')}`,
+    `jit=${Math.round((i.jitter || 0) * 1000)}ms puffer=${d('jitterBufferEmittedCount') ? Math.round(d('jitterBufferDelay') / d('jitterBufferEmittedCount') * 1000) : '-'}ms`,
+    `dekMs=${fr ? (d('totalDecodeTime') / fr * 1000).toFixed(1) : '-'}`,
+    cp ? `rtt=${Math.round((cp.currentRoundTripTime || 0) * 1000)}ms ${lc?.candidateType || '?'}-${rc?.candidateType || '?'}/${lc?.protocol || '?'}` : '',
+    document.hidden ? 'versteckt' : document.hasFocus() ? 'fokus' : 'hintergrund', extra].join(' '));
+  r.n = 0; r.gap = 0;
+}
+export function streamLogSend(st, tag, rep, track, extra = '') {
+  let o, ri; rep.forEach(r => { if (r.type === 'outbound-rtp' && r.kind === 'video') o = r; if (r.type === 'remote-inbound-rtp' && r.kind === 'video') ri = r; });
+  if (!o) return;
+  const ns = track?.nyxStats ? { ...track.nyxStats } : null;
+  if (!st.started) { st.started = true; logLine(`--- ${new Date().toLocaleString('de-DE')} · Streamen (${tag})`); }
+  const p = st.prev, pn = st.ns; st.prev = o; st.ns = ns;
+  if (!p) return;
+  const dt = (o.timestamp - p.timestamp) / 1000; if (dt <= 0) return;
+  const d = k => (o[k] || 0) - (p[k] || 0), fe = d('framesEncoded');
+  logLine([hhmmss(), tag + '-senden', `${o.frameWidth || 0}x${o.frameHeight || 0}`, `${(d('bytesSent') * 8 / dt / 1e6).toFixed(1)}M ziel=${((o.targetBitrate || 0) / 1e6).toFixed(1)}M`,
+    `kodiert=${Math.round(fe / dt)} qp=${fe ? Math.round(d('qpSum') / fe) : '-'} encMs=${fe ? (d('totalEncodeTime') / fe * 1000).toFixed(1) : '-'} lim=${o.qualityLimitationReason}`,
+    ns && pn ? `aufnahme=${Math.round((ns.in - pn.in) / dt)} weg=${ns.drop - pn.drop}` : '',
+    ri ? `verlust=${Math.round((ri.fractionLost || 0) * 100)}% rtt=${Math.round((ri.roundTripTime || 0) * 1000)}ms` : '', extra].join(' '));
+}
+// Was bremst den Streamer gerade? Wird den Zuschauern mitgeschickt (nur wenn es sich ändert).
+export function senderLimit(st, rep, track, fps) {
+  let o; rep.forEach(r => { if (r.type === 'outbound-rtp' && r.kind === 'video') o = r; });
+  let lim = o?.qualityLimitationReason === 'cpu' ? 'cpu' : o?.qualityLimitationReason === 'bandwidth' ? 'leitung' : 'ok';
+  const ns = track?.nyxStats, now = performance.now();
+  if (ns && st.lin != null && !screenIsStill(track)) {
+    const dt = (now - st.lt) / 1000, rate = (ns.in - st.lin) / dt, drop = ns.drop - st.ldrop;
+    if (lim === 'ok' && rate < fps * 0.6) lim = 'aufnahme';
+    if (lim === 'ok' && drop > rate * dt * 0.05) lim = 'encoder';
+  }
+  if (ns) { st.lin = ns.in; st.ldrop = ns.drop; st.lt = now; }
+  if (lim === st.cand) st.n++; else { st.cand = lim; st.n = 1; }
+  if (st.n >= 3 || !st.cur) st.cur = st.n >= 3 ? lim : 'ok';
+  return st.cur;
+}
+export const slimNote = s => ({ cpu: ' · ⚠ PC des Streamers am Limit', leitung: ' · ⚠ Upload des Streamers am Limit', aufnahme: ' · ⚠ Aufnahme beim Streamer hakt', encoder: ' · ⚠ Encoder beim Streamer hakt' })[s] || '';
+
 // Sender: Bewegt sich gerade wirklich nichts? (GPU-Aufnahme weiß das genau, sonst an den FPS erkennen)
 export function screenIsStill(track, outFps) {
   const st = track?.nyxStats;
@@ -1087,10 +1159,11 @@ async function updateStats() {
       rep.forEach(r => {
         if (r.type === 'inbound-rtp' && r.kind === 'video') {
           const s = fmt(r, 'inS', 'bytesReceived');
-          C.stageEl.querySelector('[data-tile="peer-screen"] .stream-stats').textContent = s.w ? `${s.w}×${s.h} · ${fpsTxt(s.fps, s.mbps, C.remoteState.still)}${codecInfo(rep, r, r.powerEfficientDecoder)}` : 'Warte auf Bild…';
+          C.stageEl.querySelector('[data-tile="peer-screen"] .stream-stats').textContent = s.w ? `${s.w}×${s.h} · ${fpsTxt(s.fps, s.mbps, C.remoteState.still)}${codecInfo(rep, r, r.powerEfficientDecoder)}${slimNote(C.remoteState.slim)}` : 'Warte auf Bild…';
         }
       });
-    }
+      streamLogRecv(C.recvLog ||= {}, '1:1', rep, all, C.stageEl.querySelector('[data-tile="peer-screen"] video'), `sender=${C.remoteState.slim || '?'}${C.remoteState.still ? ' still' : ''}`);
+    } else C.recvLog = null;
     if (C.screen) {
       await guardScreenBitrate(C.tx[2].sender, C.screenQ, C.bwGuard).catch(() => {});
       const rep = await C.tx[2].sender.getStats();
@@ -1103,7 +1176,11 @@ async function updateStats() {
           C.stageEl.querySelector('[data-tile="my-screen"] .stream-stats').textContent = s.w ? `${s.w}×${s.h} · ${fpsTxt(s.fps, s.mbps, still)}${codecInfo(rep, r, r.powerEfficientEncoder)}${lim}${guardNote(C.bwGuard, C.screenQ)}` : 'Startet…';
         }
       });
-    }
+      const trk = C.screen.getVideoTracks()[0];
+      const sl = senderLimit(C.slimSt ||= {}, rep, trk, C.screenQ.fps);
+      if (sl !== C.screenSlim) { C.screenSlim = sl; sendState(); }
+      streamLogSend(C.sendLog ||= {}, '1:1', rep, trk);
+    } else { C.sendLog = null; C.slimSt = null; C.screenSlim = null; }
     const ping = $('#voice-panel .vp-ping');
     if (ping && C.stats.rtt != null) { ping.textContent = `${C.stats.rtt} ms`; ping.className = `vp-ping ${C.stats.rtt < 80 ? 'good' : C.stats.rtt < 180 ? 'mid' : 'bad'}`; }
   } catch {}
