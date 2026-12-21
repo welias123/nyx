@@ -81,6 +81,28 @@ Klick auf **„Weitere Informationen“ → „Trotzdem ausführen“**. Das mus
 
 ---
 
+## Willkommens-Mail (optional, kostenlos)
+
+Nach dem Einrichten des Profils schickt Nyx eine schöne Willkommens-Mail im Nyx-Look
+(Vorlage: `mail/willkommen.html`). Verschickt wird sie über **EmailJS** und eine
+eigene Gmail-Adresse – bis 200 Mails im Monat gratis.
+
+1. Neue Gmail-Adresse für Nyx anlegen (z. B. `nyx.app.mail@gmail.com`).
+2. Auf **emailjs.com** kostenlos registrieren.
+3. **Email Services → Add New Service → Gmail → Connect Account**, die Nyx-Gmail wählen,
+   das Häkchen „Send email on your behalf“ setzen → **Create Service**. Die *Service ID* merken.
+4. **Email Templates → Create New Template**:
+   - **Subject:** `Willkommen bei Nyx, {{display_name}}! 🌙`
+   - **Content → Edit Content → Code Editor:** alles löschen, Inhalt von `mail/willkommen.html` einfügen.
+   - **To Email:** `{{to_email}}` · **From Name:** `Nyx` · Reply To leer lassen → **Save**.
+   - Unter **Settings** steht die *Template ID*.
+5. **Account → General:** *Public Key* kopieren.
+6. **Account → Security:** „Allow EmailJS API for non-browser applications“ einschalten
+   (Nyx ist eine Desktop-App).
+7. Die drei Werte in `app/js/firebase-config.js` bei `welcomeMail` eintragen und eine neue Version veröffentlichen.
+
+Bleiben die Werte leer, schickt Nyx stattdessen die Standard-Bestätigungsmail von Firebase.
+
 ## Selbst bauen (ohne GitHub)
 
 Voraussetzung: [Node.js](https://nodejs.org) (LTS).

@@ -1,4 +1,5 @@
 import { auth, createUserWithEmailAndPassword, signInWithEmailAndPassword, sendPasswordResetEmail, sendEmailVerification } from './firebase.js';
+import { welcomeMailReady } from './welcome-mail.js';
 import { esc, icon, toast, logoSVG } from './ui.js';
 
 const ERR = {
@@ -84,7 +85,7 @@ export function renderAuth(root) {
       else {
         const cred = await createUserWithEmailAndPassword(auth, email, pw);
         // Willkommens-Mail (mit Bestätigungs-Link) – kommt von "Nyx"
-        sendEmailVerification(cred.user)
+        if (!welcomeMailReady()) sendEmailVerification(cred.user)
           .then(() => toast(`Willkommen bei Nyx! 📬 Wir haben dir eine Mail an ${email} geschickt.`, 'success', 6000))
           .catch(() => {});
       }

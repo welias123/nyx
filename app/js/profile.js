@@ -3,6 +3,7 @@ import { state, emit } from './state.js';
 import { GAMES, findGame, gameCover } from './games.js';
 import { esc, icon, toast, avatarHTML, openModal, presenceOf, PRESENCE, hashHue, logoSVG, debounce, toDate, el } from './ui.js';
 import { desktop } from './desktop.js';
+import { welcomeMailReady, sendWelcomeMail } from './welcome-mail.js';
 
 export const USERNAME_RE = /^[a-z0-9_.]{3,20}$/;
 export const BANNER_COLORS = ['#8b5cf6', '#d946ef', '#ec4899', '#ef4444', '#f97316', '#f59e0b', '#22c55e', '#14b8a6', '#06b6d4', '#3b82f6', '#6366f1', '#27272a'];
@@ -519,6 +520,13 @@ export function renderOnboarding(root, existing, onDone) {
         games: data.games, bio: data.bio.trim(), favorites: data.favorites, onboarded: true,
       });
       toast('Profil fertig! Willkommen bei Nyx 🎉', 'success');
+      const wKey = `nyx.welcomeMail.${state.user.uid}`;
+      if (welcomeMailReady() && !localStorage.getItem(wKey)) {
+        const to = state.user.email;
+        sendWelcomeMail({ email: to, displayName: data.displayName, username: data.username })
+          .then(() => { localStorage.setItem(wKey, '1'); toast(`📬 Deine Willkommens-Mail ist unterwegs an ${to}`, 'success', 6000); })
+          .catch(e => console.warn('Willkommens-Mail fehlgeschlagen:', e));
+      }
       const s = await getDoc(doc(db, 'users', state.user.uid));
       onDone({ uid: state.user.uid, ...s.data() });
     } catch (e) {

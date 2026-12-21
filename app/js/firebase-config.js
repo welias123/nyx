@@ -24,3 +24,13 @@ export const iceServers = [
   // { urls: "turn:DEIN.relay.metered.ca:80", username: "XXX", credential: "XXX" },
   // { urls: "turn:DEIN.relay.metered.ca:443?transport=tcp", username: "XXX", credential: "XXX" },
 ];
+
+// ============================================================
+//  Willkommens-Mail (EmailJS) – siehe README.md, "Willkommens-Mail"
+//  Leer lassen = Nyx schickt die Standard-Mail von Firebase.
+// ============================================================
+export const welcomeMail = {
+  serviceId: "",   // z. B. "service_abc1234"
+  templateId: "",  // z. B. "template_xyz5678"
+  publicKey: "",   // EmailJS → Account → General → Public Key
+};
