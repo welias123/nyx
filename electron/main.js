@@ -210,8 +210,9 @@ function stopGpuCap() {
   try { g.server.close(); } catch {}
 }
 // ---- Stream-Protokoll: %APPDATA%\Nyx\stream-log.txt (bleibt auf diesem PC) ----
-let logChecks = 0;
+let logChecks = 0, lastStream = 0;
 function appendStreamLog(s) {
+  lastStream = Date.now(); // kommt jede Sekunde, solange gestreamt, zugeschaut oder gespielt wird
   if (typeof s !== 'string' || !s || s.length > 50000) return;
   const f = path.join(app.getPath('userData'), 'stream-log.txt');
   if (++logChecks % 30 === 1) { try { if (fs.statSync(f).size > 3e6) fs.renameSync(f, f.replace(/\.txt$/, '-alt.txt')); } catch {} }
@@ -468,8 +469,13 @@ app.whenReady().then(() => {
   createTray();
   setupHotkeys();
   if (process.argv.includes('--hidden')) win.once('ready-to-show', () => win.hide());
-  setTimeout(() => checkUpdates(false), 8000);
-  setInterval(() => checkUpdates(false), 30 * 60 * 1000); // alle 30 Minuten nach Updates schauen
+  // Alle 30 Minuten nach Updates schauen. Ein Update hat über 100 MB: Mitten im Stream würde es die Leitung verstopfen, dann erst danach laden
+  const autoUpdate = () => {
+    const busy = Date.now() - lastStream < 30_000;
+    if (!busy) checkUpdates(false);
+    setTimeout(autoUpdate, busy ? 60_000 : 30 * 60_000);
+  };
+  setTimeout(autoUpdate, 8000);
 });
 
 app.on('before-quit', () => { quitting = true; });

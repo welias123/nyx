@@ -417,7 +417,9 @@ export function streamLogRecv(st, tag, rep, pcRep, video, extra = '') {
     `dekMs=${fr ? (d('totalDecodeTime') / fr * 1000).toFixed(1) : '-'} ${codecName(rep, i)}`,
     cp ? `rtt=${Math.round((cp.currentRoundTripTime || 0) * 1000)}ms ${lc?.candidateType || '?'}-${rc?.candidateType || '?'}/${lc?.protocol || '?'}` : '',
     document.hidden ? 'versteckt' : document.hasFocus() ? 'fokus' : 'hintergrund', extra].join(' '));
+  const fps = Math.round(r.n / dt);
   r.n = 0; r.gap = 0;
+  return fps; // wirklich angezeigte Bilder pro Sekunde
 }
 export function streamLogSend(st, tag, rep, track, extra = '') {
   let o, ri; rep.forEach(r => { if (r.type === 'outbound-rtp' && r.kind === 'video') o = r; if (r.type === 'remote-inbound-rtp' && r.kind === 'video') ri = r; });
@@ -432,6 +434,7 @@ export function streamLogSend(st, tag, rep, track, extra = '') {
     `kodiert=${Math.round(fe / dt)} qp=${fe ? Math.round(d('qpSum') / fe) : '-'} encMs=${fe ? (d('totalEncodeTime') / fe * 1000).toFixed(1) : '-'} lim=${o.qualityLimitationReason}`,
     ns && pn ? `aufnahme=${Math.round((ns.in - pn.in) / dt)} neu=${Math.round((ns.neu - pn.neu) / dt)} weg=${ns.drop - pn.drop} umweg=${Math.round(((ns.hop || 0) - (pn.hop || 0)) / Math.max(1, ns.in - pn.in))}ms` : '',
     ri ? `verlust=${Math.round((ri.fractionLost || 0) * 100)}% rtt=${Math.round((ri.roundTripTime || 0) * 1000)}ms` : '', extra].join(' '));
+  return Math.round(fe / dt); // gesendete Bilder pro Sekunde
 }
 // Was bremst den Streamer gerade? Wird den Zuschauern mitgeschickt (nur wenn es sich ändert).
 export function senderLimit(st, rep, track, fps) {

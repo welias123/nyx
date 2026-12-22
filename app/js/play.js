@@ -282,6 +282,7 @@ function openView(p) {
   const v = el(`<div class="play-view paused">
     <video autoplay playsinline muted></video><audio autoplay></audio>
     <img class="play-cur" alt="" hidden>
+    <div class="play-fps" hidden></div>
     <div class="play-info">Verbinde …</div>
     <div class="play-menu">
       <h3>${icon('gamepad')} ${esc(p.game.name)}</h3><p class="muted">Pause · PC von ${n} <span class="play-ping"></span></p>
@@ -442,6 +443,7 @@ function openView(p) {
       (e.track.kind === 'video' ? video : audio).srcObject = new MediaStream([e.track]);
     },
     ping: t => { $v('.play-ping').textContent = t; },
+    fps: n => { const f = $v('.play-fps'); f.hidden = false; f.textContent = `${n} FPS`; },
     close: () => {
       ac.abort(); clearInterval(beat); clearInterval(report); clearTimeout(moveT); clearTimeout(echoT);
       if (caught()) document.exitPointerLock();
@@ -465,8 +467,16 @@ function setRate(p, br) {
 async function pacing(p) {
   if (P !== p || p.pacing) return;
   p.pacing = true;
-  try { setRate(p, await check(p.pc, p.pace, performance.now())); } catch {}
+  try {
+    setRate(p, await check(p.pc, p.pace, performance.now()));
+    if (p.pace.pause) { p.pace.pause = false; await rest(p); }
+  } catch {}
   p.pacing = false;
+}
+// Die Leitung ist zusammengebrochen: eine Sekunde gar nichts senden, damit sie sich leert. Danach fängt WebRTC von selbst mit einem ganzen Bild an
+async function rest(p) {
+  const send = v => tune(p.sender, s => { s.encodings[0].active = v; });
+  try { await send(false); await new Promise(r => setTimeout(r, 1000)); } finally { if (P === p) await send(true); }
 }
 async function watch(p) {
   if (P !== p || !p.startedAt) return;
@@ -474,11 +484,12 @@ async function watch(p) {
   const line = all.get([...all.values()].find(r => r.type === 'transport')?.selectedCandidatePairId);
   if (line?.currentRoundTripTime != null) p.ping = Math.round(line.currentRoundTripTime * 1000);
   if (p.role === 'owner') {
-    streamLogSend(p.log ||= {}, 'Spielen', all, p.vt, p.pace ? `deckel=${(p.pace.cap / 1e6).toFixed(1)}M stau=${Math.round(p.pace.q)}ms` : '');
+    p.shown = streamLogSend(p.log ||= {}, 'Spielen', all, p.vt, p.pace ? `deckel=${(p.pace.cap / 1e6).toFixed(1)}M stau=${Math.round(p.pace.q)}ms${p.pace.saved ? ` rettung=${p.pace.saved}` : ''}` : '') ?? p.shown;
     av1SendCheck(p.log, all);
     emit('play');
   } else {
-    streamLogRecv(p.log ||= {}, 'Spielen', all, all, p.view.video);
+    const fps = streamLogRecv(p.log ||= {}, 'Spielen', all, all, p.view.video);
+    if (fps != null) p.view.fps(fps);
     av1RecvCheck(p.log, all, p.ctx);
     if (p.ping != null) p.view.ping(`· Ping ${p.ping} ms`);
   }
@@ -511,7 +522,7 @@ on('play', () => {
   }
   const n = nameFor(p.uid);
   pill.querySelector('span').textContent = !p.live ? `Warte auf ${n} …` : !p.startedAt ? `Verbinde mit ${n} …`
-    : p.front === false ? `Klick wieder in ${p.game.name}, damit ${n} weiterspielen kann` : `${n} spielt ${p.game.name}${p.ping != null ? ` · Ping ${p.ping} ms` : ''}`;
+    : p.front === false ? `Klick wieder in ${p.game.name}, damit ${n} weiterspielen kann` : `${n} spielt ${p.game.name}${p.shown != null ? ` · ${p.shown} FPS` : ''}${p.ping != null ? ` · Ping ${p.ping} ms` : ''}`;
 });
 
 export const playBtn = attr => (desktop?.play ? `<button class="ctrl play" ${attr}="play" title="Play Game by Stream: Freund auf deinem PC spielen lassen">${icon('gamepad')}</button>` : '');

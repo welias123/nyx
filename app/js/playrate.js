@@ -6,34 +6,50 @@
 // (Ohne Importe, damit es sich einzeln nachrechnen lässt.)
 
 // WebRTC hält sich raus, es zählt nur die Obergrenze vom Encoder. Absichtlich mehr als MAX: Danach richtet sich, wie schnell die Pakete von einem Bild rausgehen
-export const PLAY_KBPS = { start: 20000, min: 20000, max: 20000 };
+export const PLAY_KBPS = { start: 16000, min: 16000, max: 16000 };
 const SAFE = 7_000_000, MAX = 15_000_000, FLOOR = 3_500_000;       // Bit/s, Reparatur-Pakete eingerechnet
+const LOW = 2_000_000;                                             // nur nach einem Zusammenbruch: So viel kam in fast allen gemessenen noch durch
 
-export const newPace = () => ({ cap: SAFE, top: MAX, bad: 0, over: 0, base: 0, wait: 0, hit: -1e9, probe: 0, hits: 0, limit: 0, q: 0 });
+export const newPace = () => ({ cap: SAFE, top: MAX, bad: 0, over: 0, dead: 0, mute: 0, saved: 0, base: 0, wait: 0, hit: -1e9, probe: 0, hits: 0, limit: 0, q: 0 });
 
 // Einmal pro Sekunde: t = Zeit (ms), rtt = Ping (ms), loss = Verlust (0 bis 1), rate = wirklich gesendet (Bit/s). Ergebnis: Obergrenze (Bit/s)
 export function pace(g, { t, rtt, loss, rate }) {
   if (rtt) g.base = Math.min(g.base ? g.base + .5 : rtt, rtt);
+  // Zusammenbruch: Zwei Sekunden hintereinander gehen über 30 % verloren, da wird kein Bild mehr fertig. Einfach weiterzusenden hält den Stau
+  // am Leben (gemessen: 21 s lang gingen 9 Mbit/s raus, 2 kamen durch). Darum sendet play.js jetzt eine Sekunde nichts, danach geht es klein weiter
+  if (t < g.mute) return g.cap;                              // kurz nach der Pause zählen noch die Verluste von davor
+  g.dead = loss > .3 && rate > 1e6 ? g.dead + 1 : 0;
+  if (g.dead >= 2) {
+    if (g.cap > SAFE) full(g, t);
+    g.pause = true; g.saved++; g.mute = t + 3500; g.dead = g.bad = g.over = 0;
+    return g.cap = LOW;
+  }
   const late = rtt ? rtt - g.base : 0, bad = late > 350 ? 2 : late > 100 || loss > .12 ? 1 : 0;
   g.bad = bad ? g.bad + bad : Math.max(0, g.bad - 1);
   g.over = g.cap > SAFE && rate > g.cap * .5 && (late > 60 || loss > .06) ? g.over + 1 : 0;
   if (g.over >= 3) {               // mehr als SAFE, und es bleibt unruhig: Hier ist die Leitung voll
-    g.limit = g.cap;
-    g.top = Math.max(SAFE, g.cap * .8);                      // mit Abstand darunter bleiben, sonst braucht jedes Bild länger
+    full(g, t);
     g.cap = Math.max(SAFE, g.cap * .6);                      // kurz weniger, damit sich der Stau auflöst
-    g.probe = t + Math.min(480_000, 60_000 * 2 ** g.hits++); // erst später nochmal höher versuchen
     g.over = g.bad = 0;
   } else if (g.bad >= 4) {         // auch SAFE geht nicht durch
     g.wait = t + (t - g.hit < 90_000 ? 45_000 : 12_000);
     g.hit = t; g.bad = 1;
-    g.cap = Math.max(FLOOR, g.cap * .75);
+    g.cap = g.cap < FLOOR ? LOW : Math.max(FLOOR, g.cap * .75);
+  } else if (g.cap < FLOOR) {      // nach einem Zusammenbruch zügig zurück
+    if (!bad && loss < .1) g.cap *= 1.15;
   } else {
     if (t > g.probe && g.top < MAX) g.top = Math.min(MAX, g.top * 1.02);
     if (g.limit && g.cap > g.limit * 1.1) g.hits = g.limit = 0; // geht jetzt doch: Das war nicht die Leitung
     // Höher nur, wenn das Bild die Bitrate auch wirklich braucht: Sonst weiß man nicht, ob die Leitung sie schafft
-    if (!bad && late < 40 && loss < .02 && t > g.wait && (g.cap < SAFE || rate > g.cap * .6)) g.cap = Math.min(g.cap < SAFE ? SAFE : g.top, g.cap * 1.04);
+    if (!bad && late < 40 && loss < .02 && t > g.wait && (g.cap < SAFE || rate > g.cap * .6)) g.cap = g.cap < SAFE ? Math.min(SAFE, g.cap * 1.08) : Math.min(g.top, g.cap * 1.04);
   }
   return g.cap;
+}
+// Hier war die Leitung voll: mit Abstand darunter bleiben (sonst braucht jedes Bild länger) und erst später nochmal höher versuchen
+function full(g, t) {
+  g.limit = g.cap;
+  g.top = Math.max(SAFE, g.cap * .8);
+  g.probe = t + Math.min(480_000, 60_000 * 2 ** g.hits++);
 }
 
 // Besitzer, jede Sekunde
