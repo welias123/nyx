@@ -306,6 +306,14 @@ export function preferH264(tx) {
 // dann die ersten 10–20 Sekunden matschig. Diese Codec-Hinweise lassen ihn sofort mit hoher Bitrate starten.
 // Untergrenze: Steht das Bild eine Weile still (Menü, Ladebildschirm), soll die Leitung danach nicht bei fast 0 neu anfangen müssen
 const START_KBPS = 12000, MIN_KBPS = 3500, MAX_KBPS = 60000;
+// Reparatur-Pakete (FlexFEC) gibt es nur für „Play Game by Stream“: Beim Zuschauen reicht der Puffer, um Verlorenes nochmal zu schicken
+function noRepair(sec) {
+  const pt = /^a=rtpmap:(\d+) flexfec-03\//m.exec(sec)?.[1];
+  if (!pt) return sec;
+  const ids = [...sec.matchAll(/^a=ssrc-group:FEC-FR \d+ (\d+)/gm)].map(m => m[1]);
+  return sec.split('\r\n').filter(l => !new RegExp(`^a=(rtpmap|fmtp|rtcp-fb):${pt} `).test(l) && !l.startsWith('a=ssrc-group:FEC-FR ') && !ids.some(id => l.startsWith(`a=ssrc:${id} `)))
+    .map(l => (l.startsWith('m=video') ? l.split(' ').filter((x, i) => i < 3 || x !== pt).join(' ') : l)).join('\r\n');
+}
 export function boostSdp(desc, instant = false) {
   if (!desc?.sdp) return desc;
   const k = instant ? PLAY_KBPS : { start: START_KBPS, min: MIN_KBPS, max: MAX_KBPS };
@@ -313,7 +321,7 @@ export function boostSdp(desc, instant = false) {
   const sdp = desc.sdp.split(/\r\n(?=m=)/).map(sec => {
     if (!sec.startsWith('m=video')) return sec;
     // „Bild sofort zeigen“ (playout-delay) nur für „Play Game by Stream“. Normale Streams behalten ihren Puffer gegen Ruckler.
-    if (!instant) sec = sec.replace(/\r\na=extmap:[^\r\n]*\/playout-delay(?=\r\n|$)/g, '');
+    if (!instant) sec = noRepair(sec.replace(/\r\na=extmap:[^\r\n]*\/playout-delay(?=\r\n|$)/g, ''));
     const pts = [...sec.matchAll(/^a=rtpmap:(\d+) (VP8|VP9|H264|AV1)\//gm)].map(m => m[1]);
     for (const pt of pts) {
       const fmtp = new RegExp(`^a=fmtp:${pt} (.*)$`, 'm');
@@ -958,6 +966,7 @@ export async function gpuScreenTrack(src, q) {
   // Mit der Ankunftszeit läuft das Bild beim Zuschauer ungleichmäßig.
   let capAt = null, cap = 0, shift = Infinity, stamp = 0, full = false;
   const emit = type => {
+    if (performance.now() < (gen.nyxHold || 0)) return;         // Notbremse beim Spielen (playrate.js)
     const t = dv.getUint32(0, true);
     cap += capAt == null ? 0 : (t - capAt) | 0; capAt = t;      // Uhr der Aufnahme (µs), läuft alle 71 Minuten über
     shift = Math.min(shift, performance.now() * 1000 - cap);    // kürzester Weg von der Aufnahme bis hierher

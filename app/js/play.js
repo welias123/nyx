@@ -15,9 +15,9 @@ import { iceServers } from './firebase-config.js';
 import { el, esc, icon, toast, openModal } from './ui.js';
 import { resolveGame } from './activity.js';
 import { remoteBusy, canPlay } from './remote.js';
-import { qualityOf, gpuScreenTrack, systemAudioTrack, setEncoding, setMaxBitrate, preferH264, boostSdp, streamLogSend, streamLogRecv, uploadNeed } from './call.js';
-import { pickCodec, av1SendCheck, av1RecvCheck } from './codec.js';
-import { newPace, steer } from './playrate.js';
+import { qualityOf, gpuScreenTrack, systemAudioTrack, setEncoding, preferH264, boostSdp, streamLogSend, streamLogRecv, uploadNeed } from './call.js';
+import { pickCodec, av1SendCheck, av1RecvCheck, tune } from './codec.js';
+import { newPace, heard, check, newLag, PLAY_BR } from './playrate.js';
 import * as snd from './sounds.js';
 
 let P = null;       // laufendes Spiel: { role: 'owner' | 'player', uid, ctx, game, live, pc, in, mv, … }
@@ -175,7 +175,8 @@ function connect(p) {
       p.startedAt = Date.now();
       snd.join();
       if (p.role === 'owner') {
-        setEncoding(p.sender, Q().br, 60, 'maintain-framerate-and-resolution').then(() => { if (P === p) p.pacer = setInterval(() => pacing(p), 200); });
+        p.pace = newPace(PLAY_BR, Number(localStorage.getItem('nyx.playRate')));
+        setEncoding(p.sender, p.br = p.pace.cap, 60, 'maintain-framerate-and-resolution').then(() => { if (P === p) p.pacer = setInterval(() => pacing(p), 200); });
         toast(`${nameFor(p.uid)} spielt jetzt ${p.game.name}. Beenden: oben im Balken oder Strg+Alt+S.`, 'info', 6000);
       }
     }
@@ -230,6 +231,7 @@ function onInput(p, [k, v, at, extra]) {
   else if (k === 'k') put({ k, c: v, d: extra ? 1 : 0 });
   else if (k === 'r') put({ k });
   else if (k === 'b') put({ k: 'p' }); // Lebenszeichen
+  else if (k === 'q' && p.pace) setRate(p, heard(p.pace, performance.now(), Math.max(0, Number(v) || 0), Math.max(0, Number(at) || 0) * 1000)); // Staut es sich?
 }
 // Zeiger, Spiel vorne/hinten, Größe … von NyxInput.exe → zum Spieler
 desktop?.play?.onGame(line => {
@@ -283,6 +285,7 @@ function openView(p) {
       <label><span>Lautstärke vom Spiel <b data-l="playVol"></b></span><input type="range" min="0" max="100" data-p="playVol"></label>
       <button class="btn danger" data-p="end">Spielen beenden</button>
       <small class="muted">Im Spiel: <kbd>Esc</kbd> lange drücken = Pause</small>
+      <small class="muted">Fühlt es sich träge an? Stell im Spiel das FPS-Limit auf 60 bis 90 und V-Sync aus.</small>
     </div></div>`);
   const $v = s => v.querySelector(s), video = $v('video'), audio = $v('audio'), img = $v('.play-cur');
   const ac = new AbortController();
@@ -417,6 +420,18 @@ function openView(p) {
     const t = p.weak ? 'Verbindung hakt …' : !front ? `${nameFor(p.uid)} hat das Spiel gerade nicht vorne` : !video.videoWidth ? 'Verbinde …' : '';
     $v('.play-info').textContent = t; $v('.play-info').hidden = !t;
   };
+  // Dem Besitzer 10-mal pro Sekunde melden, ob die Bilder später ankommen als nötig und wie viel ankommt (kbit/s)
+  const lag = newLag(); let got = 0, old = null;
+  const seen = (t, m) => { if (ac.signal.aborted) return; lag.add(m.receiveTime ?? t, m.rtpTimestamp ?? t * 90); video.requestVideoFrameCallback(seen); };
+  video.requestVideoFrameCallback(seen);
+  const report = setInterval(() => { const q = lag.take(performance.now()); if (q != null) send(p.in, ['q', q, got]); }, 100);
+  const meter = setInterval(async () => {
+    let r; (await p.pc?.getStats().catch(() => null))?.forEach(x => { if (x.type === 'inbound-rtp' && x.kind === 'video') r = x; });
+    if (!r) return;
+    const n = { t: r.timestamp, b: r.bytesReceived + (r.headerBytesReceived || 0) + (r.fecBytesReceived || 0) };
+    if (old && n.t > old.t) got = Math.round((n.b - old.b) * 8 / (n.t - old.t));
+    old = n;
+  }, 500);
   audio.volume = settings.playVol / 100;
   if (settings.outputDevice !== 'default') audio.setSinkId?.(settings.outputDevice).catch(() => {});
   document.body.append(v);
@@ -430,7 +445,7 @@ function openView(p) {
     },
     ping: t => { $v('.play-ping').textContent = t; },
     close: () => {
-      ac.abort(); clearInterval(beat); clearTimeout(moveT); clearTimeout(echoT);
+      ac.abort(); clearInterval(beat); clearInterval(report); clearInterval(meter); clearTimeout(moveT); clearTimeout(echoT);
       if (caught()) document.exitPointerLock();
       if (document.fullscreenElement === v) document.exitFullscreen().catch(() => {});
       navigator.keyboard?.unlock?.();
@@ -442,11 +457,18 @@ function openView(p) {
 }
 
 // ---------- Bitrate, Ping, Protokoll ----------
-// Besitzer, 5-mal pro Sekunde: nie mehr schicken, als die Leitung schafft – sonst staut es sich, und alles kommt zu spät an
+// Besitzer: volle Bitrate, außer es staut sich wirklich (playrate.js)
+function setRate(p, br) {
+  if (P !== p) return;
+  p.vt.nyxHold = p.pace.hold;
+  if (Math.abs(br / p.br - 1) < .03 && !p.pace.small === !p.small) return;
+  p.br = br; p.small = p.pace.small;
+  tune(p.sender, s => { s.encodings[0].maxBitrate = br; s.encodings[0].scaleResolutionDownBy = p.small ? 1.5 : 1; }).catch(() => {});
+}
 async function pacing(p) {
   if (P !== p || p.pacing) return;
   p.pacing = true;
-  try { const br = await steer(p.pc, p.pace ||= newPace(Q().br)); if (br && P === p) await setMaxBitrate(p.sender, br); } catch {}
+  try { setRate(p, await check(p.pc, p.pace, performance.now())); } catch {}
   p.pacing = false;
 }
 async function watch(p) {
@@ -455,7 +477,7 @@ async function watch(p) {
   const line = all.get([...all.values()].find(r => r.type === 'transport')?.selectedCandidatePairId);
   if (line?.currentRoundTripTime != null) p.ping = Math.round(line.currentRoundTripTime * 1000);
   if (p.role === 'owner') {
-    streamLogSend(p.log ||= {}, 'Spielen', all, p.vt);
+    streamLogSend(p.log ||= {}, 'Spielen', all, p.vt, p.pace ? `deckel=${(p.pace.cap / 1e6).toFixed(1)}M stau=${Math.round(p.pace.q)}ms` : '');
     av1SendCheck(p.log, all);
     emit('play');
   } else {
@@ -471,6 +493,7 @@ function end(msg, tell = true) {
   if (!p) return;
   P = null;
   clearTimeout(p.timer); clearInterval(p.stats); clearInterval(p.pacer);
+  if (p.pace && Date.now() - p.startedAt > 15000) localStorage.setItem('nyx.playRate', Math.round(p.pace.top)); // damit fängt es beim nächsten Mal an
   if (tell) p.ctx.send({ t: 'pg', a: 'off' });
   if (p.role === 'owner') { desktop.remote.stop(); if (p.vt) p.vt.onended = null; p.vt?.stop(); p.at?.stop(); } else p.view.close();
   try { p.pc?.close(); } catch {}
