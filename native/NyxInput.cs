@@ -8,7 +8,7 @@
 //   r          alles loslassen
 // Endet Nyx oder die Verbindung, wird alles losgelassen, was noch gedrückt ist – es bleibt nie eine Taste hängen.
 //
-// Aufruf: NyxInput.exe <nyx-pid>
+// Aufruf: NyxInput.exe <nyx-pid>            (mit Fenster dahinter: Spiel-Modus, siehe NyxInput.Play.cs)
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -19,7 +19,7 @@ using System.Threading;
 
 namespace Nyx
 {
-    static class RemoteInput
+    static partial class RemoteInput
     {
         [StructLayout(LayoutKind.Sequential)]
         struct MOUSEINPUT { public int dx, dy, mouseData; public uint dwFlags, time; public IntPtr dwExtraInfo; }
@@ -127,6 +127,9 @@ namespace Nyx
                 ReleaseAll();
                 Environment.Exit(0);
             }) { IsBackground = true }.Start();
+
+            long wnd; // „Play Game by Stream“: nur dieses eine Spiel steuern (NyxInput.Play.cs)
+            if (args.Length > 1) return long.TryParse(args[1], out wnd) ? Play(parent, new IntPtr(wnd)) : 1;
 
             var stdin = new StreamReader(Console.OpenStandardInput(), Encoding.ASCII);
             string line;

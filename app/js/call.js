@@ -9,6 +9,7 @@ import { $, el, esc, icon, toast, avatarHTML, openModal, fmtDuration, toMs, user
 import { desktop } from './desktop.js';
 import { inVoice, leaveVoice, renderVoiceRoomPanel } from './voice.js';
 import { remoteHello, remoteMsg, remoteGone, remoteCheck, decorateRemote, controlBtn, toggleControl, giveControl, endControl } from './remote.js';
+import { openPlay, playBtn, playOwner } from './play.js';
 
 // ---------- Qualitätsstufen ----------
 // Wie bei Discord: nur 1080p und 1440p, jeweils 30 oder 60 FPS. Die Bitraten liegen bewusst in dem Bereich, den
@@ -217,7 +218,7 @@ function setupDC(dc) {
   dc.onmessage = e => {
     try {
       const m = JSON.parse(e.data);
-      if (m.t === 'rc' || m.t === 'ri') { if (C === c && c.dc === dc) remoteMsg(rcCtx(c), m); return; }
+      if (m.t === 'rc' || m.t === 'ri' || m.t === 'pg') { if (C === c && c.dc === dc) remoteMsg(rcCtx(c), m); return; }
       if (m.t === 'state' && C) {
         const before = C.remoteState;
         C.remoteState = m;
@@ -236,6 +237,7 @@ const rcCtx = c => c.rc ||= {
   send: o => { if (c.dc?.readyState !== 'open') return false; try { c.dc.send(JSON.stringify(o)); return true; } catch { return false; } },
   full: () => c.dc?.bufferedAmount > 8192,
   share: () => (C === c && c.screen ? c.screenSrc : null),
+  unshare: () => { if (C === c && c.screen) stopScreen(); },
   tile: () => { const t = C === c ? c.stageEl?.querySelector('[data-tile="peer-screen"]') : null; return t && !t.hidden ? t : null; },
   open: () => { if (C === c && c.streamHidden) { c.streamHidden = false; applyOutput(); renderStage(); } },
   grow: t => { if (!t.classList.contains('focused')) focusTile(c.stageEl, t); },
@@ -300,11 +302,13 @@ export function preferH264(tx) {
 // dann die ersten 10–20 Sekunden matschig. Diese Codec-Hinweise lassen ihn sofort mit hoher Bitrate starten.
 // Untergrenze: Steht das Bild eine Weile still (Menü, Ladebildschirm), soll die Leitung danach nicht bei fast 0 neu anfangen müssen
 const START_KBPS = 12000, MIN_KBPS = 3500, MAX_KBPS = 60000;
-export function boostSdp(desc) {
+export function boostSdp(desc, instant = false) {
   if (!desc?.sdp) return desc;
   const extra = `x-google-start-bitrate=${START_KBPS};x-google-min-bitrate=${MIN_KBPS};x-google-max-bitrate=${MAX_KBPS}`;
   const sdp = desc.sdp.split(/\r\n(?=m=)/).map(sec => {
     if (!sec.startsWith('m=video')) return sec;
+    // „Bild sofort zeigen“ (playout-delay) nur für „Play Game by Stream“. Normale Streams behalten ihren Puffer gegen Ruckler.
+    if (!instant) sec = sec.replace(/\r\na=extmap:[^\r\n]*\/playout-delay(?=\r\n|$)/g, '');
     const pts = [...sec.matchAll(/^a=rtpmap:(\d+) (VP8|VP9|H264|AV1)\//gm)].map(m => m[1]);
     for (const pt of pts) {
       const fmtp = new RegExp(`^a=fmtp:${pt} (.*)$`, 'm');
@@ -796,6 +800,7 @@ export async function toggleCam(force) {
 export function openStreamDialog() {
   if (!C) return;
   if (C.screen) { stopScreen(); return; }
+  if (playOwner()) return toast('Beende zuerst „Play Game by Stream“.', 'warn');
   openStreamPicker((stream, q, src) => startScreen(stream, q, src));
 }
 
@@ -922,7 +927,7 @@ async function captureDesktop(src, q, audio) {
 // Bildschirm über die Grafikkarte: NyxCapture.exe liefert fertige NV12-Bilder in Zielgröße,
 // daraus wird eine Videospur für WebRTC. Gibt null zurück, wenn das nicht geht (dann alter Weg).
 export async function gpuScreenTrack(src, q) {
-  const r = await desktop.gpucap.start({ x: src.pt.x, y: src.pt.y, h: q.key === 'source' ? 0 : q.h, fps: q.fps, cursor: true });
+  const r = await desktop.gpucap.start(src.game ? { game: true } : { x: src.pt.x, y: src.pt.y, h: q.key === 'source' ? 0 : q.h, fps: q.fps, cursor: true });
   if (!r?.url) { console.warn('GPU-Aufnahme nicht möglich:', r?.error); return null; }
   const ac = new AbortController();
   let res;
@@ -989,8 +994,8 @@ export async function gpuScreenTrack(src, q) {
 }
 
 // Macht aus den Daten von NyxAudio.exe (48 kHz, Stereo, 16 Bit) eine Audiospur für WebRTC
-export async function systemAudioTrack() {
-  if (!(await desktop.sysaudio.start())) return null;
+export async function systemAudioTrack(o) {
+  if (!(await desktop.sysaudio.start(o))) return null;
   const gen = new MediaStreamTrackGenerator({ kind: 'audio' });
   const writer = gen.writable.getWriter();
   let ts = 0, stopped = false;
@@ -1086,6 +1091,7 @@ function buildStage() {
       <button class="ctrl" data-c="deaf"></button>
       <button class="ctrl" data-c="cam"></button>
       <button class="ctrl" data-c="screen"></button>
+      ${playBtn('data-c')}
       <button class="ctrl add" data-c="add-people" title="Freunde in den Anruf holen">${icon('userPlus')}</button>
       <button class="ctrl hang" data-c="hangup" title="Auflegen">${icon('phone')}</button>
     </div>
@@ -1097,6 +1103,7 @@ function buildStage() {
     if (c === 'deaf') toggleDeaf();
     if (c === 'cam') toggleCam();
     if (c === 'screen') openStreamDialog();
+    if (c === 'play' && C) openPlay([rcCtx(C)]);
     if (c === 'hangup') hangup();
     if (c === 'add-people' && C) { const peer = C.peer; import('./groups.js').then(m => m.addPeopleFromDM(peer)); }
     if (c === 'side-chat') toggleSideChat();

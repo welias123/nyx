@@ -92,11 +92,15 @@ namespace NyxAudio
             new Thread(() => { try { var s = Console.OpenStandardInput(); var b = new byte[64]; while (s.Read(b, 0, b.Length) > 0) { } } catch { } Environment.Exit(0); }) { IsBackground = true }.Start();
             new Thread(() => { try { Process.GetProcessById(pid).WaitForExit(); } catch { } Environment.Exit(0); }) { IsBackground = true }.Start();
 
-            // AUDIOCLIENT_ACTIVATION_PARAMS { type = PROCESS_LOOPBACK (1), { TargetProcessId, mode = EXCLUDE_TARGET_PROCESS_TREE (1) } }
+            // Mit zweiter PID („Play Game by Stream“): NUR den Ton von diesem Spiel statt den ganzen PC-Ton
+            int game = 0;
+            if (args.Length > 1) int.TryParse(args[1], out game);
+
+            // AUDIOCLIENT_ACTIVATION_PARAMS { type = PROCESS_LOOPBACK (1), { TargetProcessId, mode = INCLUDE (0) / EXCLUDE_TARGET_PROCESS_TREE (1) } }
             IntPtr prm = Marshal.AllocHGlobal(12);
             Marshal.WriteInt32(prm, 0, 1);
-            Marshal.WriteInt32(prm, 4, pid);
-            Marshal.WriteInt32(prm, 8, 1);
+            Marshal.WriteInt32(prm, 4, game > 0 ? game : pid);
+            Marshal.WriteInt32(prm, 8, game > 0 ? 0 : 1);
             // PROPVARIANT mit VT_BLOB (65): vt @0, cbSize @8, pBlobData @8+Zeigergröße
             IntPtr pv = Marshal.AllocHGlobal(24);
             for (int i = 0; i < 24; i++) Marshal.WriteByte(pv, i, 0);

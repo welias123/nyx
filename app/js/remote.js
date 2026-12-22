@@ -12,11 +12,13 @@ import { settings, onSetting } from './settings-store.js';
 import { emulator } from './firebase.js';
 import { el, esc, icon, toast, openModal } from './ui.js';
 import * as snd from './sounds.js';
+import { playMsg, playGone, playBusy } from './play.js';
 
 let R = null;        // laufende Steuerung: { role: 'owner' | 'viewer', uid, ctx, live, src | tile, detach }
 let ask = null;      // offene Frage: { role: 'viewer' (ich habe gefragt) | 'owner' (ich werde gefragt), uid, ctx, … }
 let offerBox = null; // offenes „Willst du steuern?“-Fenster beim Zuschauer
 const capable = new Set(); // wessen Nyx die Fernsteuerung schon kann (ab 1.5.0)
+export const canPlay = new Set(); // … und „Play Game by Stream“ (ab 1.6.0)
 const quiet = new Map();   // uid → bis wann neue Anfragen nach einem „Nein“ ignoriert werden
 
 const nameFor = uid => state.friends.get(uid)?.displayName || 'Dein Freund';
@@ -41,16 +43,18 @@ const STOPPED = {
 const text = (map, why, uid, or) => (Object.hasOwn(map, why) ? map[why] : map[or])(nameFor(uid));
 
 // ---------- Nachrichten vom anderen ----------
-export const remoteHello = ctx => ctx.send({ t: 'rc', a: 'hi' });
+export const remoteHello = ctx => ctx.send({ t: 'rc', a: 'hi', p: 1 });
+export const remoteBusy = () => !!(R || ask || offerBox);
 
 export function remoteMsg(ctx, m) {
+  if (m.t === 'pg') return playMsg(ctx, m);
   if (m.t === 'ri') { // Maus/Tastatur: nur von genau der Person, der ich es erlaubt habe
     if (R?.role === 'owner' && R.live && R.uid === ctx.uid) desktop.remote.input(m);
     return;
   }
   if (m.t !== 'rc') return;
   const asked = role => ask?.role === role && ask.uid === ctx.uid;
-  if (m.a === 'hi') capable.add(ctx.uid);
+  if (m.a === 'hi') { capable.add(ctx.uid); if (m.p) canPlay.add(ctx.uid); }
   else if (m.a === 'req') onRequest(ctx);
   else if (m.a === 'offer') onOffer(ctx);
   else if (m.a === 'on') {
@@ -78,7 +82,7 @@ async function onRequest(ctx) {
   const src = ctx.share();
   if (!state.friends.has(ctx.uid)) return no('friends');
   if (!desktop?.remote || !settings.allowRemote) return no('off');
-  if (R || ask || offerBox) return no('busy');
+  if (remoteBusy() || playBusy()) return no('busy');
   if (Date.now() < (quiet.get(ctx.uid) || 0)) return no('declined');
   if (!isScreen(src)) return no('noscreen');
   snd.request(); desktop.win.flash(true);
@@ -106,12 +110,12 @@ async function grant(ctx, src, offer) {
 // Knopf am eigenen Stream: einem Zuschauer die Steuerung anbieten
 export async function giveControl(ctxs) {
   if (R?.role === 'owner') return end('Fernsteuerung beendet.');
-  if (R || ask) return toast('Es läuft gerade schon eine Steuerung oder Anfrage.', 'warn');
+  if (R || ask || playBusy()) return toast('Es läuft gerade schon eine Steuerung oder Anfrage.', 'warn');
   if (!desktop?.remote) return;
   const list = ctxs.filter(c => state.friends.has(c.uid));
   if (!list.length) return toast('Gerade schaut keiner deiner Freunde zu.', 'warn');
   const ctx = list.length === 1 ? list[0] : await pickFriend(list);
-  if (!ctx || R || ask) return;
+  if (!ctx || R || ask || playBusy()) return;
   if (!capable.has(ctx.uid)) return toast(`${nameFor(ctx.uid)} braucht dafür die neueste Nyx-Version.`, 'warn', 5000);
   const src = ctx.share();
   if (!isScreen(src)) return toast('Das geht nur, wenn du einen ganzen Bildschirm teilst, nicht nur ein Fenster.', 'warn', 5000);
@@ -137,7 +141,7 @@ export function toggleControl(ctx) {
   const n = nameFor(ctx.uid);
   if (R?.role === 'viewer' && R.uid === ctx.uid) return end('Fernsteuerung beendet.');
   if (ask?.role === 'viewer' && ask.uid === ctx.uid) { cancelAsk(); return toast('Anfrage zurückgezogen.', 'info'); }
-  if (R || ask) return toast('Es läuft gerade schon eine Steuerung oder Anfrage.', 'warn');
+  if (R || ask || playBusy()) return toast('Es läuft gerade schon eine Steuerung oder Anfrage.', 'warn');
   if (!capable.has(ctx.uid)) return toast(`${n} braucht dafür die neueste Nyx-Version.`, 'warn', 5000);
   if (!ctx.send({ t: 'rc', a: 'req' })) return toast('Die Verbindung steht noch nicht ganz, versuch es gleich nochmal.', 'warn');
   ask = { role: 'viewer', uid: ctx.uid, ctx, timer: setTimeout(() => { cancelAsk(); toast(`${n} hat nicht geantwortet.`, 'warn'); }, 36000) };
@@ -147,7 +151,7 @@ export function toggleControl(ctx) {
 
 // Der Besitzer bietet mir die Steuerung an
 function onOffer(ctx) {
-  if (!state.friends.has(ctx.uid) || R || ask || offerBox) return ctx.send({ t: 'rc', a: 'off' });
+  if (!state.friends.has(ctx.uid) || remoteBusy() || playBusy()) return ctx.send({ t: 'rc', a: 'off' });
   const n = nameFor(ctx.uid);
   if (document.fullscreenElement && document.fullscreenElement !== document.documentElement) document.exitFullscreen().catch(() => {});
   snd.request(); desktop?.win.flash(true);
@@ -304,7 +308,8 @@ export const endControl = () => end('Fernsteuerung beendet.');
 
 // Verbindung zu dieser Person ist weg (aufgelegt, Kanal verlassen, Leitung unterbrochen)
 export function remoteGone(uid) {
-  capable.delete(uid);
+  capable.delete(uid); canPlay.delete(uid);
+  playGone(uid);
   if (ask?.uid === uid) cancelAsk();
   if (offerBox?.uid === uid) offerBox.close();
   if (R?.uid === uid) end(R.role === 'owner' ? `${nameFor(uid)} ist weg – Fernsteuerung beendet.` : 'Fernsteuerung beendet.');

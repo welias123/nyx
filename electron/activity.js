@@ -133,7 +133,9 @@ function helperPath() {
     return fs.existsSync(p) ? p : null;
   } catch { return null; }
 }
-function scanWithHelper() {
+let turn = Promise.resolve(); // immer nur eine Anfrage gleichzeitig
+function scanWithHelper(cmd = 'scan') { return (turn = turn.then(() => askHelper(cmd), () => askHelper(cmd))); }
+function askHelper(cmd) {
   const exe = helperPath();
   if (!exe) return Promise.resolve(null);
   if (!helper) {
@@ -158,7 +160,7 @@ function scanWithHelper() {
   return new Promise(resolve => {
     const t = setTimeout(() => { if (h.wait) { h.wait = null; resolve(null); } }, 5000);
     h.wait = text => { clearTimeout(t); resolve(text); };
-    try { h.cp.stdin.write('scan\n'); } catch { clearTimeout(t); h.wait = null; resolve(null); }
+    try { h.cp.stdin.write(cmd + '\n'); } catch { clearTimeout(t); h.wait = null; resolve(null); }
   });
 }
 function stopHelper() { const h = helper; helper = null; if (h) { try { h.cp.stdin.end(); } catch {} setTimeout(() => { try { h.cp.kill(); } catch {} }, 1000); } }
@@ -166,6 +168,16 @@ const parseLines = out => String(out || '').split(/\r?\n/).filter(Boolean).map(l
   const [name, p, ...t] = l.split('|');
   return { name, path: p, title: t.join('|') };
 });
+
+// Alle normalen Fenster (für „Play Game by Stream“)
+async function listWindows() {
+  const out = await scanWithHelper('windows');
+  if (!timer) stopHelper(); // Spiel-Aktivität aus? Dann nicht im Hintergrund weiterlaufen lassen
+  return String(out || '').split(/\r?\n/).filter(Boolean).map(l => {
+    const [hwnd, pid, x, y, name, p, ...t] = l.split('|');
+    return { hwnd, pid: Number(pid), x: Number(x), y: Number(y), name, path: p, title: t.join('|') };
+  }).filter(w => /^\d+$/.test(w.hwnd));
+}
 
 // Ersatzweg, falls NyxProcs.exe fehlt
 const PS = "$ErrorActionPreference='SilentlyContinue';[Console]::OutputEncoding=[Text.Encoding]::UTF8;Get-Process | ?{$_.MainWindowHandle -ne 0} | %{$_.ProcessName+'|'+$_.Path+'|'+$_.MainWindowTitle}";
@@ -209,4 +221,4 @@ function start(send) {
 }
 function stop() { clearInterval(timer); timer = null; current = null; stopHelper(); }
 
-module.exports = { start, stop, get: () => current, identify, detect };
+module.exports = { start, stop, get: () => current, identify, detect, listWindows };

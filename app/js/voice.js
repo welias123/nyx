@@ -8,6 +8,7 @@ import { settings, onSetting } from './settings-store.js';
 import { callState, getMic, level, micShouldBeOn, setEncoding, preferH264, boostSdp, openStreamPicker, fpsTxt, newBwGuard, guardScreenBitrate, guardNote, smoothReceiver, screenIsStill, streamLogRecv, streamLogSend, senderLimit, slimNote, inCall, hangupIfAny, toggleMute, toggleDeaf } from './call.js';
 import { can, profileOf, nameIn, ensureProfile, openVoiceChannel } from './servers.js';
 import { remoteHello, remoteMsg, remoteGone, remoteCheck, decorateRemote, controlBtn, toggleControl, giveControl, endControl } from './remote.js';
+import { openPlay, playBtn, playOwner } from './play.js';
 import * as snd from './sounds.js';
 import { $, el, esc, icon, toast, avatarHTML, fmtDuration, volumeMenu, callFullscreen, toggleSideChat } from './ui.js';
 
@@ -222,6 +223,7 @@ const rcCtx = (v, p) => p.rc ||= {
   send: o => { if (p.dc?.readyState !== 'open') return false; try { p.dc.send(JSON.stringify(o)); return true; } catch { return false; } },
   full: () => p.dc?.bufferedAmount > 8192,
   share: () => (V === v && v.screen && v.parts.get(p.uid)?.watch === me() ? v.screenSrc : null), // nur wer gerade zuschaut
+  unshare: () => { if (V === v && v.screen) stopVoiceScreen(); },
   tile: () => (V === v && v.watching === p.uid && v.tiles.get(`w:${p.uid}`)) || null,
 };
 function setupCtl(v, p, dc) {
@@ -422,6 +424,7 @@ export async function toggleVoiceCam() {
 export function toggleVoiceScreen() {
   if (!V) return;
   if (V.screen) { stopVoiceScreen(); return; }
+  if (playOwner()) return toast('Beende zuerst „Play Game by Stream“.', 'warn');
   if (!V.canStream) return toast('Du darfst auf diesem Server nicht streamen.', 'warn');
   openStreamPicker((stream, q, src) => startVoiceScreen(stream, q, src));
 }
@@ -465,7 +468,7 @@ function stopWatching() {
   if (!V) return;
   if (V.watching) snd.streamStop();
   V.watching = null;
-  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  if (document.fullscreenElement && !document.fullscreenElement.classList.contains('play-view')) document.exitFullscreen().catch(() => {});
   pushEntry(); applyOutput(); renderStage();
 }
 
@@ -490,6 +493,7 @@ function buildStage() {
       <button class="ctrl" data-vr="deaf"></button>
       <button class="ctrl" data-vr="cam"></button>
       <button class="ctrl" data-vr="screen"></button>
+      ${playBtn('data-vr')}
       <button class="ctrl hang" data-vr="leave" title="Verbindung trennen">${icon('phone')}</button>
     </div>
   </div>`);
@@ -500,6 +504,7 @@ function buildStage() {
     if (a === 'deaf') toggleDeaf();
     if (a === 'cam') toggleVoiceCam();
     if (a === 'screen') toggleVoiceScreen();
+    if (a === 'play' && V) openPlay([...V.peers.values()].filter(p => p.dc?.readyState === 'open').map(p => rcCtx(V, p)));
     if (a === 'leave') leaveVoice();
     if (a === 'menu') $('.app-shell')?.classList.toggle('show-sidebar');
     if (a === 'invite' && V) { if (V.group) (await import('./groups.js')).addPeopleToGroup(V.sid); else (await import('./servers.js')).openInviteDialog(V.sid); }

@@ -2,6 +2,7 @@
 // Ein Freund darf Maus und Tastatur nur benutzen, wenn der Besitzer es HIER erlaubt: in einem eigenen kleinen Fenster
 // des Hauptprozesses, ganz ohne JavaScript. So kann nichts in der Chat-Oberfläche (Nachrichten, Links …) die Steuerung
 // heimlich einschalten. Solange jemand steuert, bleibt der Balken mit „Beenden“ sichtbar; Strg+Alt+S beendet sofort.
+// Zwei Arten: den ganzen Bildschirm steuern (Fernsteuerung) oder nur ein Spiel („Play Game by Stream“, s.game).
 const { BrowserWindow, ipcMain, globalShortcut, screen, powerMonitor } = require('electron');
 const { spawn } = require('child_process');
 const fs = require('fs');
@@ -13,7 +14,7 @@ const RELEASE_MS = 3000; // so lange kein Lebenszeichen → gedrückte Tasten lo
 const LOST_MS = 15000;   // so lange kein Lebenszeichen → Steuerung beenden
 
 let S = null;        // laufende Frage oder Steuerung
-let env = null;      // { getWin, helperExe }
+let env = null;      // { getWin, helperExe, getGame }
 let viewing = false; // ich steuere gerade selbst jemanden → F5 & Co. gehören dem anderen PC
 
 // KeyboardEvent.code → [Scancode, erweitert]. Scancodes meinen die Position auf der Tastatur, wie eine echte Tastatur.
@@ -52,17 +53,51 @@ function toCmd(s, m) {
     default: return null; // 'p' = nur ein Lebenszeichen
   }
 }
+// „Play Game by Stream“: Bewegungen (v) und Zeiger-Positionen im Spielbild (c). Positionen auf dem ganzen
+// Bildschirm gibt es hier nicht – NyxInput.exe lässt sowieso nur Eingaben durch, solange das Spiel vorne ist.
+function toGameCmd(s, m) {
+  if (m.k === 'v') {
+    const step = v => Math.max(-4000, Math.min(4000, Math.trunc(Number(v)) || 0)), x = step(m.x), y = step(m.y);
+    return x || y ? `v ${x} ${y}` : null;
+  }
+  if (m.k === 'c') {
+    const [e, x, y] = [m.e, m.x, m.y].map(v => Math.trunc(Number(v)));
+    if (!(e >= 0 && e < 1e9 && x >= 0 && x <= 65535 && y >= 0 && y <= 65535)) return null;
+    dodge(s, x, y);
+    return `p ${e} ${x} ${y}`;
+  }
+  return m.k === 'm' ? null : toCmd(s, m);
+}
+// Der Balken liegt über dem Spiel: Zeigt der Freund dorthin, rutscht er zur Seite, sonst käme man da nie dran
+function dodge(s, x, y) {
+  const v = s.view, b = s.barRect;
+  if (!v || !b) return;
+  const px = v.x + x * v.w / 65535, py = v.y + y * v.h / 65535;
+  if (px < b.x - 10 || px > b.x + b.width + 10 || py < b.y - 10 || py > b.y + b.height + 10) return;
+  s.side = !s.side;
+  place(s);
+}
+// Zeile von NyxInput.exe (Zeiger, Spiel vorne/hinten …) → an Nyx, das schickt es dem Freund
+function fromGame(s, line) {
+  if (S !== s) return;
+  if (line === 'x') return stop('closed');
+  if (line.startsWith('s ')) { const [x, y, w, h] = line.slice(2).split(' ').map(Number); s.view = { x, y, w, h }; }
+  const w = env.getWin();
+  if (w && !w.isDestroyed()) w.webContents.send('play:game', line);
+}
 const write = (s, line) => { try { if (s.proc?.stdin.writable) s.proc.stdin.write(line + '\n'); } catch {} };
 
 // ---------- Fragen / starten / beenden ----------
 function start(o) {
-  const x = Number(o?.pt?.x), y = Number(o?.pt?.y);
   if (S) return { ok: false, why: 'busy' };
+  const game = o?.game ? env.getGame(o.game) : null;
+  if (o?.game && !game) return { ok: false, why: 'nogame' };
+  const { x, y } = game || { x: Number(o?.pt?.x), y: Number(o?.pt?.y) };
   if (!Number.isFinite(x) || !Number.isFinite(y)) return { ok: false, why: 'noscreen' };
   if (!fs.existsSync(env.helperExe('NyxInput.exe'))) return { ok: false, why: 'missing' };
   const display = screen.getDisplayNearestPoint(screen.screenToDipPoint({ x: Math.round(x), y: Math.round(y) }));
   const s = S = {
-    on: false, offer: !!o.offer, display,
+    on: false, offer: !!o.offer, display, game,
     name: String(o.name || 'Ein Freund').slice(0, 40), tag: String(o.tag || '').slice(0, 32),
     rect: screen.dipToScreenRect(null, display.bounds), shownAt: Infinity,
   };
@@ -75,13 +110,20 @@ function start(o) {
 
 function allow(s) {
   let p;
-  try { p = spawn(env.helperExe('NyxInput.exe'), [String(process.pid)], { stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true }); }
+  const args = [String(process.pid)];
+  if (s.game) args.push(s.game.id);
+  try { p = spawn(env.helperExe('NyxInput.exe'), args, { stdio: ['pipe', s.game ? 'pipe' : 'ignore', 'ignore'], windowsHide: true }); }
   catch { return stop('missing'); }
   const died = () => { if (S === s) stop('helper'); };
   p.on('error', died); p.on('exit', died); p.stdin.on('error', () => {});
+  if (s.game) {
+    let rest = '';
+    p.stdout.setEncoding('latin1');
+    p.stdout.on('data', d => { const l = (rest + d).split('\n'); rest = l.pop(); l.forEach(x => fromGame(s, x.trim())); });
+  }
   clearTimeout(s.timer);
   // Beim Anbieten muss der andere erst noch annehmen, darum darf es dort länger still sein
-  Object.assign(s, { on: true, proc: p, last: Date.now() + (s.offer ? 40000 : 5000) });
+  Object.assign(s, { on: true, proc: p, last: Date.now() + (s.game ? 50000 : s.offer ? 40000 : 5000) });
   s.hotkey = globalShortcut.register(STOP_KEY, () => stop('owner'));
   s.watch = setInterval(() => {
     const still = Date.now() - s.last;
@@ -113,7 +155,16 @@ function stop(why) {
 const esc = t => t.replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 function html(s) {
   const name = esc(s.name), who = s.tag ? `${name} (@${esc(s.tag)})` : name; // @Name dazu: Anzeigenamen kann jeder frei wählen
-  const body = s.on
+  const g = s.game && esc(s.game.name);
+  const body = s.game ? (s.on
+    ? `<div class="bar"><i class="dot"></i><b>${name}</b><span class="g">spielt ${g}</span>
+        <a class="no" href="https://nyx.invalid/nein">Beenden${s.hotkey ? '<kbd>Strg+Alt+S</kbd>' : ''}</a></div>`
+    : `<div class="ask"><h1><b>${name}</b> auf deinem PC spielen lassen?</h1>
+        <p>${who} sieht und steuert nur <b>${g}</b>, nicht den Rest deines PCs. Du kannst es jederzeit beenden.</p>
+        ${s.game.ac ? `<p class="warn">Achtung: ${g} hat einen Anti-Cheat (${esc(s.game.ac)}). Fremde Steuerung kann dort blockiert werden oder zu einer Sperre führen.</p>` : ''}
+        <div class="btns"><a class="no" href="https://nyx.invalid/nein">Abbrechen</a><a class="yes" href="https://nyx.invalid/ja">Erlauben</a></div>
+        <div class="time"></div></div>`)
+    : s.on
     ? `<div class="bar"><i class="dot"></i><b>${name}</b><span>kann deinen PC steuern</span>
         <a class="no" href="https://nyx.invalid/nein">Beenden${s.hotkey ? '<kbd>Strg+Alt+S</kbd>' : ''}</a></div>`
     : `<div class="ask"><h1>${s.offer ? `<b>${name}</b> deinen PC steuern lassen?` : `<b>${name}</b> möchte deinen PC steuern`}</h1>
@@ -132,6 +183,8 @@ h1{font-size:18px;font-weight:600;white-space:nowrap;overflow:hidden;text-overfl
 h1 b{color:#d8b4fe}
 p{margin-top:4px;color:#b6b0c9;font-size:13px}
 span{color:#cfc9e2}
+.g{max-width:150px;overflow:hidden;text-overflow:ellipsis}
+.warn{color:#fbbf6b}
 .btns{position:absolute;right:20px;bottom:18px;display:flex;gap:10px}
 a{-webkit-app-region:no-drag;display:flex;align-items:center;gap:8px;color:#fff;text-decoration:none;font-weight:600;cursor:pointer}
 .btns a{padding:9px 20px;border-radius:11px;animation:arm .7s steps(1,end)}
@@ -146,7 +199,8 @@ kbd{font:600 11px 'Segoe UI';padding:1px 6px;border-radius:5px;background:rgba(0
 }
 
 function draw(s) {
-  const w = s.on ? 500 : 540, h = s.on ? 64 : 190, b = s.display.bounds;
+  s.size = s.on ? [500, 64] : [540, s.game?.ac ? 232 : 190];
+  const [w, h] = s.size, b = s.display.bounds;
   s.shownAt = Infinity;
   const old = s.bar;
   s.bar = null; // zuerst austragen: 'closed' vom alten Fenster darf die Steuerung nicht beenden
@@ -160,6 +214,7 @@ function draw(s) {
     webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, javascript: false, backgroundThrottling: false },
   });
   bar.setAlwaysOnTop(true, 'screen-saver');
+  if (s.game && s.on) { bar.setContentProtection(true); place(s); } // im Stream unsichtbar, stört den Freund nicht
   bar.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   bar.webContents.on('will-navigate', (e, url) => {
     e.preventDefault();
@@ -174,6 +229,13 @@ function draw(s) {
   bar.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(html(s))).catch(() => {});
 }
 
+// Balken im Spiel-Modus: oben in der Mitte oder (wenn der Freund genau dort klicken will) weiter links
+function place(s) {
+  const b = s.display.bounds, [w, h] = s.size;
+  const r = { x: Math.round(b.x + (b.width - w) * (s.side ? 0.12 : 0.5)), y: b.y + 6, width: w, height: h };
+  try { s.bar.setBounds(r); s.barRect = screen.dipToScreenRect(null, r); } catch {}
+}
+
 // ---------- Anschluss an den Hauptprozess ----------
 function setup(e) {
   env = e;
@@ -185,9 +247,10 @@ function setup(e) {
     const s = S;
     if (!s?.on || !mine(ev) || !m || typeof m !== 'object') return;
     s.last = Math.max(s.last, Date.now());
-    const cmd = toCmd(s, m);
+    const cmd = s.game ? toGameCmd(s, m) : toCmd(s, m);
     if (cmd) write(s, cmd);
   });
+  ipcMain.on('play:focus', ev => { if (mine(ev) && S?.on && S.game) write(S, 'a'); }); // Spiel nach vorne holen
   screen.on('display-metrics-changed', (ev, d) => {
     if (S && d.id === S.display.id) { S.display = d; S.rect = screen.dipToScreenRect(null, d.bounds); }
   });
@@ -197,4 +260,4 @@ function setup(e) {
 // Nyx neu geladen/abgestürzt: dann gibt es keinen Anruf mehr → alles aus
 function reset() { viewing = false; stop('nyx'); }
 
-module.exports = { setup, stop, reset, isViewing: () => viewing };
+module.exports = { setup, stop, reset, isViewing: () => viewing, game: () => (S?.on && S.game) || null };

@@ -15,7 +15,7 @@ using System.Threading;
 
 namespace Nyx
 {
-    static class Cap
+    static partial class Cap
     {
         // ---------- COM über die vtable ----------
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int QIFn(IntPtr s, ref Guid iid, out IntPtr o);
@@ -119,6 +119,7 @@ namespace Nyx
         static int Main(string[] args)
         {
             if (args.Length < 6) Fail("Aufruf: NyxCapture <pid> <x> <y> <höhe> <fps> <maus>");
+            if (args.Length > 7) return Play(args); // „Play Game by Stream“: nur das Spielfenster, ohne Umweg (NyxCapture.Play.cs)
             int pid = int.Parse(args[0]), px = int.Parse(args[1]), py = int.Parse(args[2]);
             int wantH = int.Parse(args[3]), fps = Math.Max(1, Math.Min(360, int.Parse(args[4])));
             bool drawCursor = args[5] == "1";

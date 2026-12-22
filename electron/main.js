@@ -12,6 +12,7 @@ const crypto = require('crypto');
 const { pathToFileURL } = require('url');
 const activity = require('./activity');
 const remote = require('./remote');
+const games = require('./games');
 
 const APP_DIR = path.join(__dirname, '..', 'app');
 const ICON = path.join(APP_DIR, 'assets', process.platform === 'win32' ? 'icon.ico' : 'icon.png');
@@ -60,7 +61,8 @@ if (!startFlags.hwDecode) app.commandLine.appendSwitch('disable-accelerated-vide
 // Feste Untergrenze für Video: Der Encoder bekommt nie weniger als 3,5 Mbit/s, auch wenn WebRTC nach einem kurzen
 // Paketverlust die Bandbreite viel zu tief schätzt (gemessen fiel das Ziel sonst auf 0,1–0,8 Mbit/s -> pixelig, kaum Bilder).
 // Getestet auf einer nachgebauten 8-Mbit/s-Leitung: ohne 2,2–2,7 Mbit/s Tiefstwert, mit Untergrenze nie unter 3,5.
-app.commandLine.appendSwitch('force-fieldtrials', 'WebRTC-Video-MinVideoBitrate/Enabled,br:3500kbps/');
+// ForceSendPlayoutDelay: „Play Game by Stream“ zeigt jedes Bild sofort. Normale Streams handeln das nie aus (boostSdp in call.js).
+app.commandLine.appendSwitch('force-fieldtrials', 'WebRTC-Video-MinVideoBitrate/Enabled,br:3500kbps/WebRTC-ForceSendPlayoutDelay/min_ms:0,max_ms:500/');
 
 // Eigenes Protokoll nyx:// – lädt die App-Dateien wie eine echte Webseite (für Module, IndexedDB usw.)
 protocol.registerSchemesAsPrivileged([{
@@ -161,7 +163,8 @@ function createTray() {
 // ---------- Rechte (Mikrofon, Kamera, Benachrichtigungen, Bildschirm) ----------
 function setupPermissions() {
   const ses = session.defaultSession;
-  const allowed = new Set(['media', 'notifications', 'display-capture', 'fullscreen', 'clipboard-sanitized-write', 'clipboard-read', 'speaker-selection']);
+  const allowed = new Set(['media', 'notifications', 'display-capture', 'fullscreen', 'clipboard-sanitized-write', 'clipboard-read', 'speaker-selection',
+    'pointerLock', 'keyboardLock']); // Maus und Esc-Taste beim Spielen auf dem PC eines Freundes
   ses.setPermissionRequestHandler((wc, perm, cb) => cb(allowed.has(perm)));
   ses.setPermissionCheckHandler((wc, perm) => allowed.has(perm));
 
@@ -220,7 +223,9 @@ function startGpuCap(o, wc) {
     let done = false, err = '';
     const finish = v => { if (!done) { done = true; resolve(v); } };
     const gpuPids = app.getAppMetrics().filter(m => m.type === 'GPU').map(m => m.pid);
-    const cp = spawn(exe, [String(process.pid), String(Math.round(o.x)), String(Math.round(o.y)), String(o.h | 0), String(o.fps | 0), o.cursor === false ? '0' : '1', gpuPids.join(',') || '0'], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    const args = [String(process.pid), String(Math.round(o.x)), String(Math.round(o.y)), String(o.h | 0), String(o.fps | 0), o.cursor === false ? '0' : '1', gpuPids.join(',') || '0'];
+    if (o.game) args.push(o.game); // „Play Game by Stream“: nur das Fenster dieses Spiels
+    const cp = spawn(exe, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     const token = crypto.randomBytes(16).toString('hex');
     const server = http.createServer((req, res) => {
       if (req.url !== '/' + token || gpuCap?.cp !== cp || gpuCap.taken) { res.writeHead(404); res.end(); return; }
@@ -255,14 +260,14 @@ function stopSysAudio() {
   try { p.stdin.end(); } catch {}
   try { p.kill(); } catch {}
 }
-function startSysAudio(wc) {
+function startSysAudio(wc, gamePid = 0) {
   stopSysAudio();
   const exe = sysAudioExe();
   if (process.platform !== 'win32' || !fs.existsSync(exe)) return Promise.resolve(false);
   return new Promise(resolve => {
     let done = false, rest = null;
     const finish = ok => { if (done) return; done = true; if (!ok) stopSysAudio(); resolve(ok); };
-    const p = spawn(exe, [String(process.pid)], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    const p = spawn(exe, gamePid ? [String(process.pid), String(gamePid)] : [String(process.pid)], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     sysAudio = p;
     p.stderr.on('data', d => { const s = d.toString(); if (s.includes('OK')) finish(true); else if (s.includes('FEHLER')) { console.warn('NyxAudio:', s.trim()); finish(false); } });
     p.stdout.on('data', d => {
@@ -279,8 +284,14 @@ function startSysAudio(wc) {
 }
 
 function setupIpc() {
-  ipcMain.handle('sysaudio:start', e => startSysAudio(e.sender));
-  ipcMain.handle('gpucap:start', (e, o) => startGpuCap(o || {}, e.sender));
+  // game: true = nur das Spiel, für das der Besitzer gerade „Erlauben“ geklickt hat (welches, weiß nur der Hauptprozess)
+  ipcMain.handle('sysaudio:start', (e, o) => { const g = o?.game && remote.game(); return o?.game && !g ? false : startSysAudio(e.sender, g?.pid); });
+  ipcMain.handle('gpucap:start', (e, o) => {
+    if (!o?.game) return startGpuCap({ ...o, game: null }, e.sender);
+    const g = remote.game();
+    return g ? startGpuCap({ x: 0, y: 0, h: 1080, fps: 60, cursor: false, game: g.id }, e.sender) : { error: 'kein Spiel erlaubt' };
+  });
+  ipcMain.handle('play:games', () => games.list());
   ipcMain.on('gpucap:stop', () => stopGpuCap());
   ipcMain.on('streamlog:write', (e, s) => appendStreamLog(s));
   ipcMain.handle('flags:get', () => ({ saved: readStartFlags(), active: startFlags }));
@@ -292,7 +303,7 @@ function setupIpc() {
   ipcMain.on('app:restart', () => { app.relaunch(); app.quit(); });
   ipcMain.on('activity:start', e => { const wc = e.sender; activity.start(g => { if (!wc.isDestroyed()) wc.send('activity:changed', g); }); });
   ipcMain.on('activity:stop', () => activity.stop());
-  remote.setup({ getWin: () => win, helperExe });
+  remote.setup({ getWin: () => win, helperExe, getGame: games.get });
   ipcMain.on('media:start', e => startMedia(e.sender));
   ipcMain.on('media:stop', () => stopMedia());
   ipcMain.on('sysaudio:stop', () => stopSysAudio());

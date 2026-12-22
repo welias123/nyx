@@ -32,8 +32,13 @@ contextBridge.exposeInMainWorld('nyx', {
     viewing: on => ipcRenderer.send('remote:viewing', !!on),
     onStopped: cb => listen('remote:stopped', cb),
   },
+  play: { // „Play Game by Stream“
+    games: () => ipcRenderer.invoke('play:games'),
+    focus: () => ipcRenderer.send('play:focus'),
+    onGame: cb => listen('play:game', cb),
+  },
   sysaudio: {
-    start: () => ipcRenderer.invoke('sysaudio:start'),
+    start: o => ipcRenderer.invoke('sysaudio:start', o),
     stop: () => ipcRenderer.send('sysaudio:stop'),
     onData: cb => { const h = (e, d) => cb(d); ipcRenderer.on('sysaudio:data', h); return () => ipcRenderer.removeListener('sysaudio:data', h); },
   },
