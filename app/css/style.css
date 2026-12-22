@@ -1253,6 +1253,8 @@ body:has(.chat-col.fs-col) #titlebar { display: none; }
 .pg-list details .pg-ic .ic { width: 20px; height: 20px; }
 .pg-warn { margin: 0; display: block; font-size: 13px; line-height: 1.5; background: rgba(251,191,107,.1); border-color: rgba(251,191,107,.4); color: #fde3bd; }
 .pg-warn[hidden] { display: none; }
+.pg-fps { align-items: center; }
+.pg-fps span { flex: 1 1 220px; font-size: 12px; }
 .pg-q { margin-right: auto; font-size: 12px; align-self: center; }
 .pg-offer img { width: 100%; aspect-ratio: 460 / 215; object-fit: cover; border-radius: 13px; margin-bottom: 12px; }
 .pg-offer p + p { margin-top: 8px; }

@@ -15,18 +15,18 @@ import { iceServers } from './firebase-config.js';
 import { el, esc, icon, toast, openModal } from './ui.js';
 import { resolveGame } from './activity.js';
 import { remoteBusy, canPlay } from './remote.js';
-import { qualityOf, gpuScreenTrack, systemAudioTrack, setEncoding, preferH264, boostSdp, streamLogSend, streamLogRecv, uploadNeed } from './call.js';
+import { qualityOf, gpuScreenTrack, systemAudioTrack, setEncoding, preferH264, boostSdp, streamLogSend, streamLogRecv } from './call.js';
 import { pickCodec, av1SendCheck, av1RecvCheck, tune } from './codec.js';
-import { newPace, check, newLag, PLAY_BR } from './playrate.js';
+import { newPace, check, newLag } from './playrate.js';
 import * as snd from './sounds.js';
 
 let P = null;       // laufendes Spiel: { role: 'owner' | 'player', uid, ctx, game, live, pc, in, mv, … }
 let asking = null;  // Besitzer: Auswahl offen oder „Erlauben“ steht noch aus. Spieler: „Mitspielen?“ ist offen
-const Q = () => qualityOf('1080', 60);
+const Q = () => qualityOf('1080', P?.fps || settings.playFps);
 
 const nameFor = uid => state.friends.get(uid)?.displayName || 'Dein Freund';
 export const playBusy = () => !!(P || asking);
-on('codec', () => { if (P?.role === 'owner' && P.ready) pickCodec(P.sender, P.uid, Q().h); });
+on('codec', () => { if (P?.role === 'owner' && P.ready) pickCodec(P.sender, P.uid, Q().h, Q().fps); });
 export const playOwner = () => P?.role === 'owner';
 
 const WHY = {
@@ -80,9 +80,10 @@ export async function openPlay(ctxs) {
       <p class="muted">Dein Freund spielt ein Spiel, das auf deinem PC läuft. Zu sehen, zu hören und zu steuern ist nur das Spiel, nicht der Rest. Benachrichtigungen, die über dem Spiel aufploppen, sieht er aber mit.</p>
       ${ready.length > 1 ? `<div class="pg-who">${ready.map(c => `<button class="chip" data-u="${esc(c.uid)}">${esc(nameFor(c.uid))}</button>`).join('')}</div>` : ''}
       <div class="pg-list"><div class="muted pg-empty">Suche Spiele …</div></div>
+      <div class="pg-who pg-fps"><button class="chip" data-f="60">60 FPS</button><button class="chip" data-f="120">120 FPS</button><span class="muted"></span></div>
       <div class="note pg-warn" hidden></div>
     </div>
-    <div class="modal-foot"><span class="muted pg-q">1080p · 60 FPS · ca. ${uploadNeed(Q())} Mbit/s Upload</span>
+    <div class="modal-foot"><span class="muted pg-q"></span>
       <button class="btn ghost" data-again>Neu suchen</button><button class="btn primary shine" data-go disabled>${icon('gamepad')} Starten</button></div>`,
   { cls: 'pg', onClose: () => { if (asking === a) asking = null; if (go) begin(ctx, pick); } });
   const a = asking = { close };
@@ -90,6 +91,9 @@ export async function openPlay(ctxs) {
   const draw = () => {
     m.querySelectorAll('[data-u]').forEach(b => b.classList.toggle('active', b.dataset.u === ctx.uid));
     m.querySelectorAll('[data-g]').forEach(b => b.classList.toggle('active', b.dataset.g === pick?.id));
+    m.querySelectorAll('[data-f]').forEach(b => b.classList.toggle('active', Number(b.dataset.f) === Q().fps));
+    m.querySelector('.pg-fps span').textContent = Q().fps > 60 ? 'Nur, wenn das Spiel über 60 FPS schafft und dein Freund mindestens 120 Hz hat. Kostet beide PCs mehr Leistung.' : 'Läuft auf jedem PC.';
+    m.querySelector('.pg-q').textContent = `1080p · ${Q().fps} FPS · 7 bis 15 Mbit/s, je nach Leitung`;
     m.querySelector('[data-go]').disabled = !pick;
     const w = m.querySelector('.pg-warn');
     w.hidden = !pick?.ac;
@@ -114,6 +118,7 @@ export async function openPlay(ctxs) {
     if (!t) return;
     if (t.dataset.u) { ctx = ready.find(c => c.uid === t.dataset.u); draw(); }
     if (t.dataset.g) { pick = games.find(g => g.id === t.dataset.g); draw(); }
+    if (t.dataset.f) { setSetting('playFps', Number(t.dataset.f)); draw(); }
     if ('again' in t.dataset) load();
     if ('go' in t.dataset && pick) { go = true; close(); }
   });
@@ -128,7 +133,7 @@ async function begin(ctx, game) {
   if (asking === a) asking = null;
   if (!r.ok) { if (!a.off && r.why !== 'declined') toast(why(r.why, { game, uid: ctx.uid }), 'warn', 5000); return; }
   if (a.off || !ctx.alive() || !ctx.send({ t: 'pg', a: 'offer', g: game.name, i: game.appid })) { desktop.remote.stop(); return; }
-  const p = P = { role: 'owner', uid: ctx.uid, ctx, game, live: false, seq: 0, sx: 0, sy: 0, lines: new Map() };
+  const p = P = { role: 'owner', uid: ctx.uid, ctx, game, fps: Q().fps, live: false, seq: 0, sx: 0, sy: 0, lines: new Map() };
   p.timer = setTimeout(() => { if (P === p) end(`${nameFor(p.uid)} hat nicht geantwortet.`); }, 40000);
   emit('play');
 }
@@ -175,8 +180,8 @@ function connect(p) {
       p.startedAt = Date.now();
       snd.join();
       if (p.role === 'owner') {
-        p.pace = newPace(PLAY_BR);
-        setEncoding(p.sender, p.br = p.pace.cap, 60, 'maintain-framerate-and-resolution').then(() => { if (P === p) p.pacer = setInterval(() => pacing(p), 1000); });
+        p.pace = newPace();
+        setEncoding(p.sender, p.br = p.pace.cap, Q().fps, 'maintain-framerate-and-resolution').then(() => { if (P === p) p.pacer = setInterval(() => pacing(p), 1000); });
         toast(`${nameFor(p.uid)} spielt jetzt ${p.game.name}. Beenden: oben im Balken oder Strg+Alt+S.`, 'info', 6000);
       }
     }
@@ -197,7 +202,7 @@ async function onSdp(p, d) {
       p.ctx.send({ t: 'pg', a: 'sdp', d: { type: 'answer', sdp: pc.localDescription.sdp } });
     } else if (d?.type === 'answer' && p.role === 'owner' && p.pc?.signalingState === 'have-local-offer') {
       await p.pc.setRemoteDescription(boostSdp(d, true));
-      await pickCodec(p.sender, p.uid, Q().h);
+      await pickCodec(p.sender, p.uid, Q().h, Q().fps);
     } else return;
     p.ready = true;
     for (const c of p.ice || []) await p.pc.addIceCandidate(c).catch(() => {});
@@ -285,7 +290,7 @@ function openView(p) {
       <label><span>Lautstärke vom Spiel <b data-l="playVol"></b></span><input type="range" min="0" max="100" data-p="playVol"></label>
       <button class="btn danger" data-p="end">Spielen beenden</button>
       <small class="muted">Im Spiel: <kbd>Esc</kbd> lange drücken = Pause</small>
-      <small class="muted">Fühlt es sich träge an? Stell im Spiel das FPS-Limit auf 60 bis 90 und V-Sync aus.</small>
+      <small class="muted">Fühlt es sich träge an? Im Spiel V-Sync aus und ein FPS-Limit setzen, bei dem die Grafikkarte nicht ganz voll ist.</small>
     </div></div>`);
   const $v = s => v.querySelector(s), video = $v('video'), audio = $v('audio'), img = $v('.play-cur');
   const ac = new AbortController();
@@ -450,12 +455,12 @@ function openView(p) {
 }
 
 // ---------- Bitrate, Ping, Protokoll ----------
-// Besitzer: volle Bitrate, außer es staut sich sekundenlang (playrate.js)
+// Besitzer: so viel Bitrate, wie die Leitung schafft (playrate.js)
 function setRate(p, br) {
   if (P !== p) return;
-  if (Math.abs(br / p.br - 1) < .03 && !p.pace.small === !p.small) return;
-  p.br = br; p.small = p.pace.small;
-  tune(p.sender, s => { s.encodings[0].maxBitrate = br; s.encodings[0].scaleResolutionDownBy = p.small ? 1.5 : 1; }).catch(() => {});
+  if (Math.abs(br / p.br - 1) < .03) return;
+  p.br = br;
+  tune(p.sender, s => { s.encodings[0].maxBitrate = br; }).catch(() => {});
 }
 async function pacing(p) {
   if (P !== p || p.pacing) return;

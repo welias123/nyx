@@ -22,6 +22,7 @@ export const DEFAULTS = {
   allowRemote: true, // Freunde dürfen fragen, ob sie meinen PC steuern dürfen
   playSens: 100,     // „Play Game by Stream“: Maus-Geschwindigkeit und Lautstärke beim Spielen (in %)
   playVol: 100,
+  playFps: 60,       // 60 oder 120 Bilder pro Sekunde (sucht der aus, auf dessen PC das Spiel läuft)
   // Sounds
   sounds: true,
   messageSound: true,

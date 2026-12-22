@@ -1,26 +1,38 @@
-// Bitrate für „Play Game by Stream“: bleibt oben.
+// Bitrate für „Play Game by Stream“: so viel, wie die Leitung schafft, ohne dass es sich staut.
 // Zwei Versuche, jeden kleinen Stau vorherzusehen, haben in echten Runden nur geschadet: 1.7.0 ging bei jedem verlorenen Paket runter,
 // 1.7.1 hielt späte Bilder für eine volle Leitung (dabei war nur der PC beschäftigt) und blieb bei 2,5 Mbit/s hängen.
-// Darum jetzt: volle Bitrate. Runter geht es nur, wenn Ping oder Verlust mehrere Sekunden am Stück klar zu hoch sind.
+// Darum jetzt: Start bei SAFE, von da langsam hoch, solange Ping und Verlust ruhig sind. Bleibt es darüber drei Sekunden unruhig, zurück.
+// Kürzere Zucker macht der Ping auch ohne Stau (gemessen: alle 20 s einer), die zählen nicht. Unter SAFE geht es nur, wenn es gar nicht durchgeht.
 // (Ohne Importe, damit es sich einzeln nachrechnen lässt.)
 
-export const PLAY_KBPS = { start: 8000, min: 8000, max: 8000 }; // WebRTC hält sich raus, es zählt nur die Obergrenze vom Encoder
-export const PLAY_BR = 7_000_000;                               // Bit/s, Reparatur-Pakete eingerechnet
-const FLOOR = 2_500_000;
+// WebRTC hält sich raus, es zählt nur die Obergrenze vom Encoder. Absichtlich mehr als MAX: Danach richtet sich, wie schnell die Pakete von einem Bild rausgehen
+export const PLAY_KBPS = { start: 20000, min: 20000, max: 20000 };
+const SAFE = 7_000_000, MAX = 15_000_000, FLOOR = 3_500_000;       // Bit/s, Reparatur-Pakete eingerechnet
 
-export const newPace = br => ({ br, cap: br, bad: 0, base: 0, next: 0, hit: -1e9, small: false, q: 0 });
+export const newPace = () => ({ cap: SAFE, top: MAX, bad: 0, over: 0, base: 0, wait: 0, hit: -1e9, probe: 0, hits: 0, limit: 0, q: 0 });
 
-// Einmal pro Sekunde: t = Zeit (ms), rtt = Ping (ms), loss = Verlust (0 bis 1). Ergebnis: Obergrenze (Bit/s)
-export function pace(g, { t, rtt, loss }) {
+// Einmal pro Sekunde: t = Zeit (ms), rtt = Ping (ms), loss = Verlust (0 bis 1), rate = wirklich gesendet (Bit/s). Ergebnis: Obergrenze (Bit/s)
+export function pace(g, { t, rtt, loss, rate }) {
   if (rtt) g.base = Math.min(g.base ? g.base + .5 : rtt, rtt);
   const late = rtt ? rtt - g.base : 0, bad = late > 350 ? 2 : late > 100 || loss > .12 ? 1 : 0;
   g.bad = bad ? g.bad + bad : Math.max(0, g.bad - 1);
-  if (g.bad >= 4) {
-    g.next = t + (t - g.hit < 90_000 ? 45_000 : 12_000); // kommt es bald wieder, dann länger unten bleiben
+  g.over = g.cap > SAFE && rate > g.cap * .5 && (late > 60 || loss > .06) ? g.over + 1 : 0;
+  if (g.over >= 3) {               // mehr als SAFE, und es bleibt unruhig: Hier ist die Leitung voll
+    g.limit = g.cap;
+    g.top = Math.max(SAFE, g.cap * .8);                      // mit Abstand darunter bleiben, sonst braucht jedes Bild länger
+    g.cap = Math.max(SAFE, g.cap * .6);                      // kurz weniger, damit sich der Stau auflöst
+    g.probe = t + Math.min(480_000, 60_000 * 2 ** g.hits++); // erst später nochmal höher versuchen
+    g.over = g.bad = 0;
+  } else if (g.bad >= 4) {         // auch SAFE geht nicht durch
+    g.wait = t + (t - g.hit < 90_000 ? 45_000 : 12_000);
     g.hit = t; g.bad = 1;
     g.cap = Math.max(FLOOR, g.cap * .75);
-  } else if (!bad && t > g.next) g.cap = Math.min(g.br, g.cap * 1.06);
-  g.small = g.cap < 3_000_000 || (g.small && g.cap < 4_200_000); // so langsame Leitung, dass 1080p nur Matsch wäre → scharfe 720p
+  } else {
+    if (t > g.probe && g.top < MAX) g.top = Math.min(MAX, g.top * 1.02);
+    if (g.limit && g.cap > g.limit * 1.1) g.hits = g.limit = 0; // geht jetzt doch: Das war nicht die Leitung
+    // Höher nur, wenn das Bild die Bitrate auch wirklich braucht: Sonst weiß man nicht, ob die Leitung sie schafft
+    if (!bad && late < 40 && loss < .02 && t > g.wait && (g.cap < SAFE || rate > g.cap * .6)) g.cap = Math.min(g.cap < SAFE ? SAFE : g.top, g.cap * 1.04);
+  }
   return g.cap;
 }
 
@@ -32,9 +44,10 @@ export async function check(pc, g, t) {
     if (r.type === 'outbound-rtp') o = r; else if (r.type === 'remote-inbound-rtp') i = r;
   });
   if (!o || !i) return g.cap;
-  const n = { sent: o.packetsSent, lost: i.packetsLost || 0 }, a = g.last || n;
+  const n = { t: o.timestamp, bytes: o.bytesSent + (o.headerBytesSent || 0), sent: o.packetsSent, lost: i.packetsLost || 0 }, a = g.last;
   g.last = n;
-  return pace(g, { t, rtt: (i.roundTripTime || 0) * 1000, loss: n.sent > a.sent ? Math.max(0, n.lost - a.lost) / (n.sent - a.sent) : 0 });
+  if (!a || n.t <= a.t) return g.cap;
+  return pace(g, { t, rtt: (i.roundTripTime || 0) * 1000, loss: n.sent > a.sent ? Math.max(0, n.lost - a.lost) / (n.sent - a.sent) : 0, rate: (n.bytes - a.bytes) * 8000 / (n.t - a.t) });
 }
 
 // Spieler: Um wie viel später als im besten Fall kommen die Bilder an? Nur fürs Protokoll.

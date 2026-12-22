@@ -294,7 +294,7 @@ function setupIpc() {
   ipcMain.handle('gpucap:start', (e, o) => {
     if (!o?.game) return startGpuCap({ ...o, game: null }, e.sender);
     const g = remote.game();
-    return g ? startGpuCap({ x: 0, y: 0, h: 1080, fps: 60, cursor: false, game: g.id }, e.sender) : { error: 'kein Spiel erlaubt' };
+    return g ? startGpuCap({ x: 0, y: 0, h: 1080, fps: o.fps === 120 ? 120 : 60, cursor: false, game: g.id }, e.sender) : { error: 'kein Spiel erlaubt' };
   });
   ipcMain.handle('play:games', () => games.list());
   ipcMain.on('gpucap:stop', () => stopGpuCap());

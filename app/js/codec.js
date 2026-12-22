@@ -2,6 +2,7 @@
 // - AV1 sieht bei gleicher Leitung viel besser aus als H.264: gemessen bei 3,5 Mbit/s +2,9 dB, das entspricht fast doppelt so viel Upload.
 //   Nur wenn die Grafikkarte es selbst kodiert (ab RTX 40, RX 7000, Intel Arc) und der Zuschauer es anzeigen kann (Nyx ab 1.7.0).
 // - Über 1080p bleibt es bei H.264: Ist die Grafikkarte durch ein Spiel voll, schafft sie 1440p in AV1 nur mit ~23 FPS.
+// - Beim Spielen („Play Game by Stream“) mit 120 FPS auch: AV1 anzeigen dauert auf einem schnellen Prozessor 6,4 ms, pro Bild sind aber nur 8,3 ms Zeit.
 // - H.264 im Main-Profil statt Baseline: +0,9 dB, ohne Mehrkosten. Das kann jede Nyx-Version anzeigen.
 // Gewechselt wird im laufenden Stream, ohne neu zu verbinden. Kommt eine Seite mit AV1 nicht hinterher, geht es zurück auf H.264.
 import { emit } from './state.js';
@@ -35,10 +36,10 @@ export function tune(sender, change) {
 }
 
 // Vor dem Senden und immer, wenn sich etwas geändert hat. Geht das hier nicht, bleibt einfach das ausgehandelte H.264
-export async function pickCodec(sender, uid, height) {
+export async function pickCodec(sender, uid, height, fps = 60) {
   if (!sender) return;
   try {
-    const av1 = height <= 1080 && !broken && viewers.has(uid) && await av1Hardware();
+    const av1 = height <= 1080 && fps <= 60 && !broken && viewers.has(uid) && await av1Hardware();
     await tune(sender, p => {
       const e = p.encodings[0], want = (av1 && p.codecs?.find(c => c.mimeType === 'video/AV1')) || p.codecs?.find(main); // leer: noch nicht ausgehandelt
       if (!want || (e.codec?.mimeType === want.mimeType && e.codec.sdpFmtpLine === want.sdpFmtpLine)) return false;

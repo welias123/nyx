@@ -942,7 +942,7 @@ async function captureDesktop(src, q, audio) {
 // Bildschirm über die Grafikkarte: NyxCapture.exe liefert fertige NV12-Bilder in Zielgröße,
 // daraus wird eine Videospur für WebRTC. Gibt null zurück, wenn das nicht geht (dann alter Weg).
 export async function gpuScreenTrack(src, q) {
-  const r = await desktop.gpucap.start(src.game ? { game: true } : { x: src.pt.x, y: src.pt.y, h: q.key === 'source' ? 0 : q.h, fps: q.fps, cursor: true });
+  const r = await desktop.gpucap.start(src.game ? { game: true, fps: q.fps } : { x: src.pt.x, y: src.pt.y, h: q.key === 'source' ? 0 : q.h, fps: q.fps, cursor: true });
   if (!r?.url) { console.warn('GPU-Aufnahme nicht möglich:', r?.error); return null; }
   const ac = new AbortController();
   let res;
