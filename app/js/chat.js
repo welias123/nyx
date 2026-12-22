@@ -10,6 +10,7 @@ import { desktop } from './desktop.js';
 import { INVITE_LINK_RE } from './links.js';
 import { attachVoiceRecorder, voiceHTML } from './voicemsg.js';
 import { listenCardHTML } from './music.js';
+import { attachFiles, filesHTML, dropFiles } from './files.js';
 
 let chatsUnsub = null;
 const READ_KEY = () => `nyx.read.${state.user.uid}`;
@@ -121,6 +122,7 @@ export function openChat(fid) {
   const input = main.querySelector('#msg-input');
   const form = main.querySelector('#composer');
   attachVoiceRecorder(form, (t, x) => sendMessage(fid, t, x));
+  attachFiles(form, { at: `chats/${pair}/messages`, send: (t, x) => sendMessage(fid, t, x) });
   const side = main.querySelector('#profile-side');
   bindProfileCard(side);
 
@@ -381,8 +383,8 @@ export function renderMessages(msgs, {
       ${grouped ? `<time class="side-time">${fmtTime(d)}</time>` : `<button class="msg-av" data-uid-av="${esc(author.uid)}">${avatarHTML(author, 40)}</button>`}
       <div class="msg-body">
         ${grouped ? '' : `<div class="msg-meta"><b data-uid-av="${esc(author.uid)}" ${color ? `style="color:${color}"` : ''}>${name}</b><time>${fmtStamp(d)}</time>${m.pinned ? `<span class="pin-tag">${icon('pin')} Angepinnt</span>` : ''}</div>`}
-        ${m.voice?.data ? voiceHTML(m) : m.listen?.host ? listenCardHTML(m) : `${onlyLink ? '' : `<div class="msg-text ${jumbo ? 'jumbo' : ''}">${formatText(text, { mentions })}${m.editedAt ? '<small class="edited">(bearbeitet)</small>' : ''}</div>`}
-        ${embedsFor(text)}`}
+        ${m.voice?.data ? voiceHTML(m) : m.listen?.host ? listenCardHTML(m) : `${onlyLink || (m.files && !m.cap) ? '' : `<div class="msg-text ${jumbo ? 'jumbo' : ''}">${formatText(text, { mentions })}${m.editedAt ? '<small class="edited">(bearbeitet)</small>' : ''}</div>`}
+        ${embedsFor(text)}${m.files ? filesHTML(m, nameOf(author) || 'Unbekannt') : ''}`}
         ${reactionsHTML(m, who)}
       </div>
       <div class="msg-tools">
@@ -390,7 +392,7 @@ export function renderMessages(msgs, {
         <button class="icon-btn sm" data-act="react-msg" title="Reaktion hinzufügen">${icon('smilePlus')}</button>
         <button class="icon-btn sm" data-act="reply-msg" title="Antworten">${icon('reply')}</button>
         ${canPin(m) ? `<button class="icon-btn sm ${m.pinned ? 'on' : ''}" data-act="pin-msg" title="${m.pinned ? 'Nicht mehr anpinnen' : 'Anpinnen'}">${icon('pin')}</button>` : ''}
-        ${m.from === me && !m.voice && !m.listen ? `<button class="icon-btn sm" data-act="edit-msg" title="Bearbeiten">${icon('edit')}</button>` : ''}
+        ${m.from === me && !m.voice && !m.listen && !(m.files && !m.cap) ? `<button class="icon-btn sm" data-act="edit-msg" title="Bearbeiten">${icon('edit')}</button>` : ''}
         ${canDelete(m) ? `<button class="icon-btn sm danger" data-act="del-msg" title="Löschen">${icon('trash')}</button>` : ''}
       </div>
     </div>`;
@@ -431,7 +433,7 @@ export async function messageAction(e, { msgs, msgRef, form, input, nameOf }) {
     if (v && v !== m.text) updateDoc(msgRef(id), { text: v, editedAt: serverTimestamp() }).catch(err => toast(`Bearbeiten fehlgeschlagen: ${err.message}`, 'error'));
   }
   if (act === 'del-msg' && await confirmDialog({ title: 'Nachricht löschen?', text: 'Das kann nicht rückgängig gemacht werden.', ok: 'Löschen', danger: true }))
-    deleteDoc(msgRef(id)).catch(err => toast(err.message, 'error'));
+    deleteDoc(msgRef(id)).then(() => dropFiles(m, msgRef(id).parent.path)).catch(err => toast(err.message, 'error'));
   return true;
 }
 

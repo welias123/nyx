@@ -13,6 +13,7 @@ import { startServers, stopServers, mountServerUI, joinByCode, inviteMenuHTML, s
 import { leaveVoice } from './voice.js';
 import { startActivity, stopActivity, activityOf, statusShort } from './activity.js';
 import { showMusic, stopMusic } from './music.js';
+import { startFiles, stopFiles } from './files.js';
 import { startGroups, stopGroups, openGroup, groupName, groupAvatarHTML, isGroupUnread, groupCallParts, inGroupCall, groupRinging, leaveGroup, joinGroupCall, addPeopleToGroup } from './groups.js';
 
 let subs = [];
@@ -60,6 +61,7 @@ export function mountMain(root, profile) {
   startGroups();
   startCallListener();
   initCallHotkeys();
+  startFiles();
   startServers();
   mountServerUI();
 
@@ -170,7 +172,7 @@ export async function unmountMain() {
   runCleanup();
   stopServers();
   subs.forEach(u => { try { u(); } catch {} }); subs = [];
-  stopFriends(); stopChatsListener(); stopCallListener(); stopGroups();
+  stopFriends(); stopChatsListener(); stopCallListener(); stopGroups(); stopFiles();
   await stopActivity();
   await stopPresence();
   state.friends.clear(); state.friendIds = new Set(); state.chats.clear();

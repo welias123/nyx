@@ -40,7 +40,7 @@ export {
 export {
   doc, getDoc, getDocFromServer, getDocs, setDoc, updateDoc, deleteDoc, addDoc, collection, query, where,
   orderBy, limit, limitToLast, onSnapshot, serverTimestamp, runTransaction, writeBatch, deleteField,
-  arrayUnion, arrayRemove, increment, Timestamp
+  arrayUnion, arrayRemove, increment, Timestamp, getCountFromServer
 } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
 
 export {

@@ -13,6 +13,7 @@ const { pathToFileURL } = require('url');
 const activity = require('./activity');
 const remote = require('./remote');
 const games = require('./games');
+const { setupFiles, serveShared } = require('./files');
 
 const APP_DIR = path.join(__dirname, '..', 'app');
 const ICON = path.join(APP_DIR, 'assets', process.platform === 'win32' ? 'icon.ico' : 'icon.png');
@@ -76,6 +77,7 @@ protocol.registerSchemesAsPrivileged([{
 function registerProtocol() {
   protocol.handle('nyx', req => {
     const { pathname } = new URL(req.url);
+    if (pathname.startsWith('/__shared/')) return serveShared(req); // Dateien, die von hier aus direkt an Freunde gehen
     let rel = decodeURIComponent(pathname);
     if (rel === '/' || rel === '') rel = '/index.html';
     const file = path.normalize(path.join(APP_DIR, rel));
@@ -465,6 +467,7 @@ app.whenReady().then(() => {
   registerProtocol();
   setupPermissions();
   setupIpc();
+  setupFiles();
   createWindow();
   createTray();
   setupHotkeys();

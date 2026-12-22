@@ -1,5 +1,5 @@
 // Sichere Brücke zwischen App-Oberfläche und Windows-Funktionen
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 const listen = (channel, cb) => {
   const fn = (e, data) => cb(data);
@@ -59,6 +59,11 @@ contextBridge.exposeInMainWorld('nyx', {
     check: () => ipcRenderer.invoke('update:check'),
     install: () => ipcRenderer.send('update:install'),
     onStatus: cb => listen('update:status', cb),
+  },
+  files: { // große Dateien direkt von diesem PC verschicken
+    share: (key, file) => { let p = ''; try { p = webUtils.getPathForFile(file); } catch {} return p ? ipcRenderer.invoke('files:share', key, p) : Promise.resolve(false); },
+    size: key => ipcRenderer.invoke('files:size', key),
+    unshare: key => ipcRenderer.send('files:unshare', key),
   },
   media: {
     search: (kind, q) => ipcRenderer.invoke('media:search', { kind, q }),

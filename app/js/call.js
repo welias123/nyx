@@ -386,6 +386,7 @@ export function smoothReceiver(rcv) {
 // Zeigt bei Rucklern, WO es hakt: Leitung (Verlust/Nachsenden), PC des Streamers oder der eigene PC (Anzeige).
 const logBuf = []; let logT = 0;
 function logLine(s) {
+  state.streamAt = Date.now(); // jede Sekunde, solange ein Stream läuft: Dateien nehmen dann Rücksicht (files.js)
   logBuf.push(s);
   if (Date.now() - logT > 2000 && desktop?.streamlog) { logT = Date.now(); desktop.streamlog.write(logBuf.splice(0).join('\n')); }
 }

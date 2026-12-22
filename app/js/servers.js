@@ -18,6 +18,7 @@ import { inviteUrl, parseInvite } from './links.js';
 import { joinVoice, leaveVoice, voiceChannel, voiceUsersHTML, watchVoiceChannels, showVoiceRoom } from './voice.js';
 import { activityOf, statusShort } from './activity.js';
 import { attachVoiceRecorder } from './voicemsg.js';
+import { attachFiles } from './files.js';
 
 // ================= Rechte =================
 export const PERMS = [
@@ -677,16 +678,19 @@ export function openTextChannel(sid, cid) {
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); form.requestSubmit(); }
     if (e.key === 'Escape' && form._reply) { form.querySelector('.reply-bar')?.remove(); form._reply = null; }
   });
+  const maySend = () => {
+    const cur = state.channels.get(sid)?.get(c.id) || c;
+    if (!cur.slowmode || can(sid, 'manageMessages') || Date.now() - lastSent >= cur.slowmode * 1000) return true;
+    toast(`Slowmode: Du kannst in ${Math.ceil((cur.slowmode * 1000 - (Date.now() - lastSent)) / 1000)} s wieder schreiben.`, 'warn');
+    return false;
+  };
+  const tidy = t => (can(sid, 'mentionEveryone') ? t : t.replace(/@(everyone|here)\b/g, '@\u200b$1'));
+  if (canSend) attachFiles(form, { at: `servers/${sid}/channels/${c.id}/messages`, gate: maySend, tidy, send: async (t, x) => { await sendChannelMessage(sid, c.id, t, x); lastSent = Date.now(); } });
   form.addEventListener('submit', async e => {
     e.preventDefault();
     let text = input.value.trim();
-    if (!text || !canSend) return;
-    const cur = state.channels.get(sid)?.get(c.id) || c;
-    if (cur.slowmode && !can(sid, 'manageMessages') && Date.now() - lastSent < cur.slowmode * 1000) {
-      const left = Math.ceil((cur.slowmode * 1000 - (Date.now() - lastSent)) / 1000);
-      return toast(`Slowmode: Du kannst in ${left} s wieder schreiben.`, 'warn');
-    }
-    if (!can(sid, 'mentionEveryone')) text = text.replace(/@(everyone|here)\b/g, '@\u200b$1');
+    if (!text || !canSend || !maySend()) return;
+    text = tidy(text);
     const replyTo = form._reply;
     input.value = ''; autosize();
     form.querySelector('.reply-bar')?.remove(); form._reply = null;

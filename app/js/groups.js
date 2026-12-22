@@ -15,6 +15,7 @@ import * as snd from './sounds.js';
 import { $, el, esc, icon, toast, avatarHTML, toMs, openModal, confirmDialog, promptDialog } from './ui.js';
 import { desktop } from './desktop.js';
 import { attachVoiceRecorder } from './voicemsg.js';
+import { attachFiles } from './files.js';
 
 export const MAX_GROUP = 10;
 const me = () => state.user?.uid;
@@ -444,12 +445,14 @@ export async function openGroup(gid) {
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); form.requestSubmit(); }
     if (e.key === 'Escape' && form._reply) { form.querySelector('.reply-bar')?.remove(); form._reply = null; }
   });
-  attachVoiceRecorder(form, (t, x) => {
+  const post = (t, x) => {
     const b = writeBatch(db);
     b.set(doc(colRef), { from: me(), text: t, createdAt: serverTimestamp(), ...x });
-    b.update(doc(db, 'groups', gid), { lastMessageAt: serverTimestamp(), lastFrom: me(), lastText: t });
+    b.update(doc(db, 'groups', gid), { lastMessageAt: serverTimestamp(), lastFrom: me(), lastText: t.slice(0, 100) });
     return b.commit();
-  });
+  };
+  attachVoiceRecorder(form, post);
+  attachFiles(form, { at: `groups/${gid}/messages`, send: post });
   form.addEventListener('submit', async e => {
     e.preventDefault();
     const text = input.value.trim();
