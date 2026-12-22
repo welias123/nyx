@@ -2,7 +2,7 @@
 // - Nur unter Freunden, nur im Anruf und nur, solange du deinen ganzen Bildschirm teilst.
 // - Erlauben musst du es jedes Mal selbst. Das fragt der Hauptprozess in einem eigenen Fenster ab (electron/remote.js).
 // - Maus und Tastatur gehen direkt von PC zu PC (WebRTC-Datenkanal des Anrufs), nichts davon läuft über Firebase.
-// Nachrichten: { t: 'rc', a: 'hi' | 'req' | 'no' | 'on' | 'offer' | 'ok' | 'off' } und Eingaben { t: 'ri', k: … }
+// Nachrichten: { t: 'rc', a: 'hi' | 'h264' | 'req' | 'no' | 'on' | 'offer' | 'ok' | 'off' } und Eingaben { t: 'ri', k: … }
 //
 // call.js (1:1) und voice.js (Gruppen, Server-Lobbys) geben je Gegenüber ein „ctx“ mit:
 //   uid, alive(), send(obj), full(), share() = meine geteilte Quelle, tile() = Kachel mit dem Stream des anderen
@@ -13,6 +13,7 @@ import { emulator } from './firebase.js';
 import { el, esc, icon, toast, openModal } from './ui.js';
 import * as snd from './sounds.js';
 import { playMsg, playGone, playBusy } from './play.js';
+import { av1Viewer } from './codec.js';
 
 let R = null;        // laufende Steuerung: { role: 'owner' | 'viewer', uid, ctx, live, src | tile, detach }
 let ask = null;      // offene Frage: { role: 'viewer' (ich habe gefragt) | 'owner' (ich werde gefragt), uid, ctx, … }
@@ -43,7 +44,7 @@ const STOPPED = {
 const text = (map, why, uid, or) => (Object.hasOwn(map, why) ? map[why] : map[or])(nameFor(uid));
 
 // ---------- Nachrichten vom anderen ----------
-export const remoteHello = ctx => ctx.send({ t: 'rc', a: 'hi', p: 1 });
+export const remoteHello = ctx => ctx.send({ t: 'rc', a: 'hi', p: 1, v: 1 }); // p = Play Game by Stream, v = zeigt AV1 an (codec.js)
 export const remoteBusy = () => !!(R || ask || offerBox);
 
 export function remoteMsg(ctx, m) {
@@ -54,7 +55,8 @@ export function remoteMsg(ctx, m) {
   }
   if (m.t !== 'rc') return;
   const asked = role => ask?.role === role && ask.uid === ctx.uid;
-  if (m.a === 'hi') { capable.add(ctx.uid); if (m.p) canPlay.add(ctx.uid); }
+  if (m.a === 'hi') { capable.add(ctx.uid); if (m.p) canPlay.add(ctx.uid); av1Viewer(ctx.uid, m.v); }
+  else if (m.a === 'h264') av1Viewer(ctx.uid, false); // sein PC kommt mit AV1 nicht hinterher
   else if (m.a === 'req') onRequest(ctx);
   else if (m.a === 'offer') onOffer(ctx);
   else if (m.a === 'on') {
@@ -308,7 +310,7 @@ export const endControl = () => end('Fernsteuerung beendet.');
 
 // Verbindung zu dieser Person ist weg (aufgelegt, Kanal verlassen, Leitung unterbrochen)
 export function remoteGone(uid) {
-  capable.delete(uid); canPlay.delete(uid);
+  capable.delete(uid); canPlay.delete(uid); av1Viewer(uid, false);
   playGone(uid);
   if (ask?.uid === uid) cancelAsk();
   if (offerBox?.uid === uid) offerBox.close();

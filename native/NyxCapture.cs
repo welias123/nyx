@@ -1,11 +1,13 @@
 // NyxCapture – Bildschirm-Aufnahme über die Grafikkarte (wie Discord/OBS).
 // DXGI Desktop Duplication holt das Bild direkt aus der GPU, der Video-Prozessor der Grafikkarte
 // verkleinert es und wandelt es in NV12 um. Nur das fertige, kleine Bild geht zur CPU.
+// Lastet ein Spiel die Grafikkarte voll aus, übernimmt der schnelle Weg aus NyxCapture.Quick.cs.
 //
 // Aufruf: NyxCapture.exe <nyx-pid> <x> <y> <zielHöhe|0> <fps> <maus 1|0>
 //   x/y: ein Punkt (echte Pixel) auf dem gewünschten Bildschirm
 // Ausgabe stdout: Pakete mit 16 Byte Kopf (magic 'NYXF', typ, breite, höhe) + NV12-Bild (typ 0)
 //                 typ 1 = "gleiches Bild nochmal" (nichts hat sich geändert, kein Bild dabei)
+//                 typ 2 = wie typ 0, aber nur der Mauszeiger hat sich bewegt
 // stderr: "OK <breite> <höhe> <hz>" sobald es läuft, sonst "FEHLER ..."
 using System;
 using System.Diagnostics;
@@ -119,6 +121,7 @@ namespace Nyx
         static int Main(string[] args)
         {
             if (args.Length < 6) Fail("Aufruf: NyxCapture <pid> <x> <y> <höhe> <fps> <maus>");
+            GameWnd.RealPixels(); // sonst meldet Windows die Lage der Bildschirme mal in echten, mal in skalierten Pixeln
             if (args.Length > 7) return Play(args); // „Play Game by Stream“: nur das Spielfenster, ohne Umweg (NyxCapture.Play.cs)
             int pid = int.Parse(args[0]), px = int.Parse(args[1]), py = int.Parse(args[2]);
             int wantH = int.Parse(args[3]), fps = Math.Max(1, Math.Min(360, int.Parse(args[4])));
@@ -203,6 +206,17 @@ namespace Nyx
             Console.Error.WriteLine("OK " + tw + " " + th + " " + hz); Console.Error.Flush();
 
             var sw0 = Stopwatch.StartNew(); double interval = 1000.0 / fps, next = 0;
+            var quick = new Quick(adapter, sw, sh, tw, th, fps); Sender sender = null; byte[] spare = null; bool fresh = false;
+            const int SHOW = 0, TRIAL = 1; int[] kind = new int[RING]; double[] born = new double[RING];
+            // Auftrag an die Grafikkarte: verkleinern, in NV12 umrechnen, zum Abholen bereitlegen
+            Func<int, bool> submit = why =>
+            {
+                if (blt(vctx, vp, outView, 0, 1, streams) < 0) return false;
+                copy(context, stages[ringHead], outTex); kind[ringHead] = why; born[ringHead] = sw0.Elapsed.TotalMilliseconds;
+                ringHead = (ringHead + 1) % RING; inFlight++;
+                flush(context);
+                return true;
+            };
             while (true)
             {
                 double now = sw0.Elapsed.TotalMilliseconds;
@@ -233,6 +247,7 @@ namespace Nyx
                                 Fn<VpOutCsFn>(vctx, 15)(vctx, vp, U32s(4 | (1 << 4)));
                                 Fn<VpStreamBoolFn>(vctx, 37)(vctx, vp, 0, 0);
                                 Marshal.WriteIntPtr(streams, 32, inView);
+                                quick.Size(sw, sh); for (int i = 0; i < RING; i++) if (kind[i] == TRIAL) kind[i] = SHOW;
                                 try { Console.Error.WriteLine("NEU " + sw + "x" + sh); Console.Error.Flush(); } catch { }
                             }
                             else
@@ -243,8 +258,10 @@ namespace Nyx
                         }
                     }
                 }
+                else if (quick.On && (quick.Taken || now < next - quick.Lead)) quick.Rest((quick.Taken ? next : next - quick.Lead) - now);
                 else
                 {
+                    if (quick.On) wait = (uint)Math.Max(0, Math.Floor(next - quick.Work - now)); // danach reicht die Zeit für diesen Takt nicht mehr
                     IntPtr res; int hr = acquire(dupl, wait, info, out res);
                     if (hr == ACCESS_LOST) { Rel(dupl); dupl = IntPtr.Zero; }
                     else if (hr >= 0)
@@ -252,7 +269,20 @@ namespace Nyx
                         if (Marshal.ReadInt64(info, 0) != 0 && res != IntPtr.Zero)
                         {
                             IntPtr tex = QI(res, IID_Tex2D);
-                            if (tex != IntPtr.Zero) { copy(context, inTex, tex); Rel(tex); dirty = true; }
+                            if (tex != IntPtr.Zero)
+                            {
+                                if (quick.On && quick.Fetch(tex, clean))
+                                {
+                                    haveFrame = curMoved = fresh = quick.Taken = true;
+                                }
+                                else
+                                {
+                                    copy(context, inTex, tex); dirty = true;
+                                    // Soll gewechselt werden? Dann erst ein Bild auf beiden Wegen holen und vergleichen
+                                    if (inFlight < RING && quick.TryDue() && quick.Fetch(tex, quick.Test)) { dirty = false; if (!submit(TRIAL)) quick.Judge(null); }
+                                }
+                                Rel(tex);
+                            }
                         }
                         if (Marshal.ReadInt64(info, 8) != 0)
                         {
@@ -275,29 +305,27 @@ namespace Nyx
                         release(dupl);
                     }
                     else if (hr != WAIT_TIMEOUT) { Rel(dupl); dupl = IntPtr.Zero; }
+                    if (quick.On && sw0.Elapsed.TotalMilliseconds >= next - quick.Work - 1) quick.Taken = true; // nichts Neues für diesen Takt
                 }
 
                 now = sw0.Elapsed.TotalMilliseconds;
                 if (now < next) continue;
-                next += interval; if (next < now - interval) next = now + interval;
+                bool behind = now - next > interval * .5; double tick = next;
+                next += interval; if (next < now - interval) { next = now + interval; tick = now; }
+                quick.Taken = false;
 
-                if (dirty && inFlight < RING)
-                {
-                    dirty = false;
-                    if (blt(vctx, vp, outView, 0, 1, streams) >= 0)
-                    {
-                        copy(context, stages[ringHead], outTex); ringHead = (ringHead + 1) % RING; inFlight++;
-                        flush(context);
-                    }
-                }
+                if (quick.On) dirty = false;
+                if (dirty && inFlight < RING) { dirty = false; submit(SHOW); }
                 // fertige Bilder abholen – ohne auf die Grafikkarte zu warten
                 while (inFlight > 0)
                 {
                     IntPtr st = stages[ringTail];
                     int mh = map(context, st, 0, 1, DO_NOT_WAIT, mapped);
                     if (mh == STILL_DRAWING) break;
+                    int why = kind[ringTail];
                     ringTail = (ringTail + 1) % RING; inFlight--;
-                    if (mh < 0) continue;
+                    if (mh < 0) { if (why == TRIAL) quick.Judge(null); continue; }
+                    if (quick.On) { unmap(context, st, 0); continue; } // inzwischen gewechselt
                     IntPtr pData = Marshal.ReadIntPtr(mapped, 0); int pitch = Marshal.ReadInt32(mapped, 8);
                     if (pitch == tw) Marshal.Copy(pData, clean, 0, frameBytes);
                     else
@@ -307,20 +335,34 @@ namespace Nyx
                         for (int r = 0; r < th / 2; r++) Marshal.Copy(uv + r * pitch, clean, o + r * tw, tw);
                     }
                     unmap(context, st, 0);
-                    haveFrame = true; curMoved = true;
+                    haveFrame = curMoved = fresh = true;
+                    if (why == TRIAL) quick.Judge(clean);
                 }
+                if (quick.On) quick.Fast(behind);
+                else quick.Slow(inFlight > 0 && now - born[ringTail] > interval * .7); // der Auftrag vom letzten Takt ist noch nicht fertig
                 if (!haveFrame) continue;
                 try
                 {
+                    quick.Count(fresh, curMoved);
+                    byte[] data = rep;
                     if (curMoved)
                     {
-                        curMoved = false;
+                        data = outBuf; outBuf[4] = (byte)(fresh ? 0 : 2); curMoved = fresh = false;
                         Buffer.BlockCopy(clean, 0, outBuf, 16, frameBytes);
                         if (drawCursor && curVis && shW > 0) DrawCursor(outBuf, 16, tw, th, tw / (double)sw, curX, curY, shapeBuf, shType, shW, shH, shPitch);
-                        stdout.Write(outBuf, 0, outBuf.Length);
                     }
-                    else stdout.Write(rep, 0, 16);
-                    stdout.Flush();
+                    Stamp(data, tick);
+                    if (quick.On)
+                    {
+                        if (sender == null) { sender = new Sender(stdout); spare = (byte[])outBuf.Clone(); }
+                        sender.Send(data);
+                        if (data == outBuf) { outBuf = spare; spare = data; } // das nächste Bild kommt in den anderen Puffer
+                    }
+                    else
+                    {
+                        if (sender != null) sender.Wait();
+                        stdout.Write(data, 0, data.Length); stdout.Flush();
+                    }
                 }
                 catch { Restore(); return 0; }
             }
@@ -328,9 +370,12 @@ namespace Nyx
 
         static void WriteHead(byte[] b, int type, int w, int h)
         {
-            BitConverter.GetBytes(0x4E595846).CopyTo(b, 0); BitConverter.GetBytes(type).CopyTo(b, 4);
+            BitConverter.GetBytes(type).CopyTo(b, 4);
             BitConverter.GetBytes(w).CopyTo(b, 8); BitConverter.GetBytes(h).CopyTo(b, 12);
         }
+
+        // Aufnahmezeit in Mikrosekunden (läuft alle 71 Minuten über, das rechnet Nyx heraus)
+        static void Stamp(byte[] b, double ms) { BitConverter.GetBytes(unchecked((uint)(long)(ms * 1000))).CopyTo(b, 0); }
 
         // Mauszeiger auf der CPU ins NV12-Bild malen (DXGI liefert ihn getrennt vom Bild)
         static void DrawCursor(byte[] f, int off, int w, int h, double s, int cx, int cy, byte[] sh, int type, int sw, int shh, int pitch)

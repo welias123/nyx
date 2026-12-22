@@ -15,7 +15,9 @@ import { iceServers } from './firebase-config.js';
 import { el, esc, icon, toast, openModal } from './ui.js';
 import { resolveGame } from './activity.js';
 import { remoteBusy, canPlay } from './remote.js';
-import { qualityOf, gpuScreenTrack, systemAudioTrack, setEncoding, preferH264, boostSdp, newBwGuard, guardScreenBitrate, streamLogSend, streamLogRecv, uploadNeed } from './call.js';
+import { qualityOf, gpuScreenTrack, systemAudioTrack, setEncoding, setMaxBitrate, preferH264, boostSdp, streamLogSend, streamLogRecv, uploadNeed } from './call.js';
+import { pickCodec, av1SendCheck, av1RecvCheck } from './codec.js';
+import { newPace, steer } from './playrate.js';
 import * as snd from './sounds.js';
 
 let P = null;       // laufendes Spiel: { role: 'owner' | 'player', uid, ctx, game, live, pc, in, mv, … }
@@ -24,6 +26,7 @@ const Q = () => qualityOf('1080', 60);
 
 const nameFor = uid => state.friends.get(uid)?.displayName || 'Dein Freund';
 export const playBusy = () => !!(P || asking);
+on('codec', () => { if (P?.role === 'owner' && P.ready) pickCodec(P.sender, P.uid, Q().h); });
 export const playOwner = () => P?.role === 'owner';
 
 const WHY = {
@@ -172,7 +175,7 @@ function connect(p) {
       p.startedAt = Date.now();
       snd.join();
       if (p.role === 'owner') {
-        setEncoding(p.sender, Q().br, 60, 'maintain-framerate-and-resolution');
+        setEncoding(p.sender, Q().br, 60, 'maintain-framerate-and-resolution').then(() => { if (P === p) p.pacer = setInterval(() => pacing(p), 200); });
         toast(`${nameFor(p.uid)} spielt jetzt ${p.game.name}. Beenden: oben im Balken oder Strg+Alt+S.`, 'info', 6000);
       }
     }
@@ -193,6 +196,7 @@ async function onSdp(p, d) {
       p.ctx.send({ t: 'pg', a: 'sdp', d: { type: 'answer', sdp: pc.localDescription.sdp } });
     } else if (d?.type === 'answer' && p.role === 'owner' && p.pc?.signalingState === 'have-local-offer') {
       await p.pc.setRemoteDescription(boostSdp(d, true));
+      await pickCodec(p.sender, p.uid, Q().h);
     } else return;
     p.ready = true;
     for (const c of p.ice || []) await p.pc.addIceCandidate(c).catch(() => {});
@@ -437,17 +441,26 @@ function openView(p) {
   };
 }
 
-// ---------- Ping, Upload-Anpassung, Protokoll ----------
+// ---------- Bitrate, Ping, Protokoll ----------
+// Besitzer, 5-mal pro Sekunde: nie mehr schicken, als die Leitung schafft – sonst staut es sich, und alles kommt zu spät an
+async function pacing(p) {
+  if (P !== p || p.pacing) return;
+  p.pacing = true;
+  try { const br = await steer(p.pc, p.pace ||= newPace(Q().br)); if (br && P === p) await setMaxBitrate(p.sender, br); } catch {}
+  p.pacing = false;
+}
 async function watch(p) {
   if (P !== p || !p.startedAt) return;
   const all = await p.pc.getStats();
-  all.forEach(r => { if (r.type === 'candidate-pair' && r.nominated && r.state === 'succeeded' && r.currentRoundTripTime != null) p.ping = Math.round(r.currentRoundTripTime * 1000); });
+  const line = all.get([...all.values()].find(r => r.type === 'transport')?.selectedCandidatePairId);
+  if (line?.currentRoundTripTime != null) p.ping = Math.round(line.currentRoundTripTime * 1000);
   if (p.role === 'owner') {
-    await guardScreenBitrate(p.sender, Q(), p.guard ||= newBwGuard(Q()));
     streamLogSend(p.log ||= {}, 'Spielen', all, p.vt);
+    av1SendCheck(p.log, all);
     emit('play');
   } else {
     streamLogRecv(p.log ||= {}, 'Spielen', all, all, p.view.video);
+    av1RecvCheck(p.log, all, p.ctx);
     if (p.ping != null) p.view.ping(`· Ping ${p.ping} ms`);
   }
 }
@@ -457,7 +470,7 @@ function end(msg, tell = true) {
   const p = P;
   if (!p) return;
   P = null;
-  clearTimeout(p.timer); clearInterval(p.stats);
+  clearTimeout(p.timer); clearInterval(p.stats); clearInterval(p.pacer);
   if (tell) p.ctx.send({ t: 'pg', a: 'off' });
   if (p.role === 'owner') { desktop.remote.stop(); if (p.vt) p.vt.onended = null; p.vt?.stop(); p.at?.stop(); } else p.view.close();
   try { p.pc?.close(); } catch {}

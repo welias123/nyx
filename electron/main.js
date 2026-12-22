@@ -62,7 +62,10 @@ if (!startFlags.hwDecode) app.commandLine.appendSwitch('disable-accelerated-vide
 // Paketverlust die Bandbreite viel zu tief schätzt (gemessen fiel das Ziel sonst auf 0,1–0,8 Mbit/s -> pixelig, kaum Bilder).
 // Getestet auf einer nachgebauten 8-Mbit/s-Leitung: ohne 2,2–2,7 Mbit/s Tiefstwert, mit Untergrenze nie unter 3,5.
 // ForceSendPlayoutDelay: „Play Game by Stream“ zeigt jedes Bild sofort. Normale Streams handeln das nie aus (boostSdp in call.js).
-app.commandLine.appendSwitch('force-fieldtrials', 'WebRTC-Video-MinVideoBitrate/Enabled,br:3500kbps/WebRTC-ForceSendPlayoutDelay/min_ms:0,max_ms:500/');
+app.commandLine.appendSwitch('force-fieldtrials', 'WebRTC-Video-MinVideoBitrate/Enabled,vp8_br:3500kbps,vp9_br:3500kbps,h264_br:3500kbps,av1_br:1500kbps/WebRTC-ForceSendPlayoutDelay/min_ms:0,max_ms:500/');
+
+// AV1 von der Grafikkarte kodieren lassen (in Chromium noch aus). Viel besseres Bild bei gleicher Leitung; benutzt wird es nur, wenn es hier wirklich geht (codec.js).
+app.commandLine.appendSwitch('enable-features', 'WebRtcAV1HWEncode');
 
 // Eigenes Protokoll nyx:// – lädt die App-Dateien wie eine echte Webseite (für Module, IndexedDB usw.)
 protocol.registerSchemesAsPrivileged([{
@@ -237,6 +240,8 @@ function startGpuCap(o, wc) {
     gpuCap = { cp, server, taken: false };
     cp.stderr.on('data', d => {
       err += d;
+      // Wechselt die Aufnahme den Weg (NyxCapture.Quick.cs), steht das im Stream-Protokoll
+      for (const l of String(d).split(/\r?\n/)) if (/^(WEG|LANGSAM|NEU) /.test(l)) appendStreamLog(`${new Date().toLocaleTimeString('de-DE')} Aufnahme ${l.slice(0, 200)}`);
       const m = /OK (\d+) (\d+) (\d+)/.exec(err);
       if (m && !done) server.listen(0, '127.0.0.1', () => {
         if (gpuCap?.cp === cp) { boostedPids = nyxPids(wc); setNyxPriority(boostedPids, true); }

@@ -7,6 +7,7 @@ import { state, emit, on, setCleanup } from './state.js';
 import { settings, onSetting } from './settings-store.js';
 import { callState, getMic, level, micShouldBeOn, setEncoding, preferH264, boostSdp, openStreamPicker, fpsTxt, newBwGuard, guardScreenBitrate, guardNote, smoothReceiver, screenIsStill, streamLogRecv, streamLogSend, senderLimit, slimNote, inCall, hangupIfAny, toggleMute, toggleDeaf } from './call.js';
 import { can, profileOf, nameIn, ensureProfile, openVoiceChannel } from './servers.js';
+import { pickCodec, av1SendCheck, av1RecvCheck } from './codec.js';
 import { remoteHello, remoteMsg, remoteGone, remoteCheck, decorateRemote, controlBtn, toggleControl, giveControl, endControl } from './remote.js';
 import { openPlay, playBtn, playOwner } from './play.js';
 import * as snd from './sounds.js';
@@ -350,8 +351,11 @@ function applyEncodings(p) {
   if (!V || p.tx.length < 4) return;
   setEncoding(p.tx[0].sender, V.bitrate, undefined);
   if (V.cam) setEncoding(p.tx[1].sender, 1_500_000, 30, 'balanced', 1, 'low');
-  if (p.sendingScreen) setEncoding(p.tx[2].sender, (p.bwGuard?.q === V.screenQ && p.bwGuard.cap) || V.screenQ.br, V.screenQ.fps, 'maintain-resolution', V.screenScale);
+  if (p.sendingScreen) setEncoding(p.tx[2].sender, (p.bwGuard?.q === V.screenQ && p.bwGuard.cap) || V.screenQ.br, V.screenQ.fps, 'maintain-resolution', V.screenScale).then(() => sharpen(p));
 }
+// Bestes Bildformat für diesen Zuschauer (codec.js)
+const sharpen = async p => { if (V?.screen && p.sendingScreen) await pickCodec(p.tx[2]?.sender, p.uid, V.screenQ.h); };
+on('codec', uid => V?.peers.forEach(p => { if (!uid || p.uid === uid) sharpen(p); }));
 
 // Bildschirm nur an die senden, die auf "Stream ansehen" geklickt haben (spart Upload – wie bei Discord)
 function updateScreenSenders() {
@@ -361,7 +365,7 @@ function updateScreenSenders() {
     const want = !!(V.screen && V.parts.get(p.uid)?.watch === me());
     if (want === p.sendingScreen) continue;
     p.sendingScreen = want;
-    p.tx[2].sender.replaceTrack(want ? V.screen.getVideoTracks()[0] : null).then(() => { if (want) applyEncodings(p); }).catch(() => {});
+    sharpen(p).then(() => { if (V && p.sendingScreen === want) return p.tx[2].sender.replaceTrack(want ? V.screen.getVideoTracks()[0] : null); }).then(() => { if (want) applyEncodings(p); }).catch(() => {});
     p.tx[3].sender.replaceTrack(want ? V.screen.getAudioTracks()[0] || null : null).catch(() => {});
   }
 }
@@ -716,6 +720,7 @@ async function statsLoop() {
           if (box) box.textContent = s.w ? `${s.w}×${s.h} · ${fpsTxt(s.fps, s.mbps, v.parts.get(p.uid)?.still)}${codec(rep, r, r.powerEfficientDecoder)}${slimNote(v.parts.get(p.uid)?.slim)}` : 'Warte auf Bild…';
         });
         streamLogRecv(p.recvLog ||= {}, 'Lobby', rep, all, v.tiles.get(`w:${p.uid}`)?.querySelector('video'), `sender=${v.parts.get(p.uid)?.slim || '?'}${v.parts.get(p.uid)?.still ? ' still' : ''}`);
+        av1RecvCheck(p.recvLog, rep, rcCtx(v, p));
       } else p.recvLog = null;
     }
     if (v.screen) {
@@ -738,6 +743,7 @@ async function statsLoop() {
         const sl = senderLimit(v.slimSt ||= {}, rep, trk, v.screenQ.fps);
         if (sl !== v.screenSlim) { v.screenSlim = sl; pushEntry(); }
         streamLogSend(p.sendLog ||= {}, 'Lobby', rep, trk, viewers + ' Zuschauer');
+        av1SendCheck(p.sendLog, rep);
       } else if (box) box.textContent = 'Noch niemand schaut zu';
     }
   } catch {}

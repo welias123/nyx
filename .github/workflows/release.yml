@@ -35,7 +35,7 @@ jobs:
 
       - name: GPU-Aufnahme bauen (NyxCapture.exe – Bildschirm über die Grafikkarte)
         shell: pwsh
-        run: '& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" -nologo -optimize+ -platform:x64 -target:exe -unsafe -out:native\NyxCapture.exe native\NyxCapture.cs native\NyxCapture.Play.cs native\NyxCopy.cs native\NyxGame.cs; if (!(Test-Path native\NyxCapture.exe)) { exit 1 }'
+        run: '& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" -nologo -optimize+ -platform:x64 -target:exe -unsafe -out:native\NyxCapture.exe native\NyxCapture.cs native\NyxCapture.Play.cs native\NyxCapture.Quick.cs native\NyxCopy.cs native\NyxGame.cs; if (!(Test-Path native\NyxCapture.exe)) { exit 1 }'
       - name: Ton-Helfer bauen (NyxAudio.exe – PC-Sound ohne Nyx, kein Echo)
         shell: pwsh
         run: '& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" -nologo -optimize+ -platform:x64 -target:exe -out:native\NyxAudio.exe native\NyxAudio.cs; if (!(Test-Path native\NyxAudio.exe)) { exit 1 }'

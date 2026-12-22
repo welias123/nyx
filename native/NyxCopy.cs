@@ -55,7 +55,7 @@ namespace Nyx
         {
             Pitch = (w * 4 + 255) & ~255;
             Guid g = DEVICE; int hr = D3D12CreateDevice(adapter, 0xb000, ref g, out dev);
-            if (hr < 0) { Error = "Gerät 0x" + hr.ToString("X8"); return; }
+            if (hr < 0) { Error = "Direct3D 12 0x" + hr.ToString("X8"); return; }
             IntPtr d = Mem(16); Marshal.WriteInt32(d, 0, COPY); Marshal.WriteInt32(d, 4, HIGH);
             g = QUEUE; hr = Fn<QueueFn>(dev, 8)(dev, d, ref g, out queue); Marshal.FreeHGlobal(d);
             if (hr < 0) { Error = "Warteschlange 0x" + hr.ToString("X8"); return; }

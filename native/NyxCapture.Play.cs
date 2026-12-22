@@ -109,6 +109,7 @@ namespace Nyx
                 {
                     double w0 = clock.Elapsed.TotalMilliseconds;
                     if (playStat) age.Add((Stopwatch.GetTimestamp() - made) * 1000.0 / Stopwatch.Frequency);
+                    Stamp(buf, made * 1000.0 / Stopwatch.Frequency);
                     stdout.Write(buf, 0, buf.Length); stdout.Flush();
                     have = true; lastOut = clock.Elapsed.TotalMilliseconds;
                     if (playStat) wr.Add(lastOut - w0);
@@ -179,6 +180,7 @@ namespace Nyx
                     long born; while (slow != null && slow.Take(buf, out born)) send(born);
                     if (have && (slow == null || slow.InFlight == 0) && clock.Elapsed.TotalMilliseconds - lastOut >= interval * 1.5)
                     {
+                        Stamp(rep, Stopwatch.GetTimestamp() * 1000.0 / Stopwatch.Frequency);
                         stdout.Write(rep, 0, 16); stdout.Flush(); reps++;
                         lastOut = clock.Elapsed.TotalMilliseconds;
                     }
@@ -206,12 +208,16 @@ namespace Nyx
         {
             var o = new byte[buf.Length]; long made; var t = Stopwatch.StartNew();
             while (!probe.Take(o, out made)) { if (t.ElapsedMilliseconds > 500 || probe.InFlight == 0) return 0; Thread.Sleep(1); }
+            return Alike(buf, o, 16, tw, th);
+        }
+        static int Alike(byte[] buf, byte[] o, int off, int tw, int th)
+        {
             int lo = 255, hi = 0, bad = 0; const int N = 24, B = 8;
             if (tw < N * B || th < N * B) return 1;
             for (int gy = 0; gy < N; gy++) for (int gx = 0; gx < N; gx++)
             {
                 int x0 = (tw - B) * gx / (N - 1), y0 = (th - B) * gy / (N - 1), a = 0, b = 0;
-                for (int y = y0; y < y0 + B; y++) for (int x = x0; x < x0 + B; x++) { int i = 16 + y * tw + x; a += buf[i]; b += o[i]; }
+                for (int y = y0; y < y0 + B; y++) for (int x = x0; x < x0 + B; x++) { int i = off + y * tw + x; a += buf[i]; b += o[i]; }
                 a /= B * B; b /= B * B; lo = Math.Min(lo, b); hi = Math.Max(hi, b);
                 if (Math.Abs(a - b) > 20) bad++;
             }
@@ -254,11 +260,21 @@ namespace Nyx
             }
             public bool Start(IntPtr tex, IntPtr box, long made)
             {
-                copyReg(ctx, inTex, 0, 0, 0, 0, tex, 0, box);
+                if (tex != IntPtr.Zero) copyReg(ctx, inTex, 0, 0, 0, 0, tex, 0, box); // ohne Bild: nur messen, wie lange es dauert
                 bool ok = blt(vctx, vp, outView, 0, 1, streams) >= 0;
                 if (ok) { copy(ctx, stages[head], outTex); born[head] = made; head = (head + 1) % RING; InFlight++; }
                 flush(ctx);
                 return ok;
+            }
+            // Nur messen: Ist der Auftrag durch?
+            public bool Done()
+            {
+                if (InFlight == 0) return true;
+                int hr = map(ctx, stages[tail], 0, 1, DO_NOT_WAIT, mapped);
+                if (hr == STILL_DRAWING) return false;
+                if (hr >= 0) unmap(ctx, stages[tail], 0);
+                tail = (tail + 1) % RING; InFlight--;
+                return true;
             }
             // Ist das älteste Bild fertig? Dann in den Puffer damit
             public bool Take(byte[] buf, out long made)
