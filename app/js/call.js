@@ -409,6 +409,7 @@ export function streamLogRecv(st, tag, rep, pcRep, video, extra = '') {
   const dt = (i.timestamp - p.timestamp) / 1000; if (dt <= 0) return;
   const d = k => (i[k] || 0) - (p[k] || 0);
   const r = st.vr || { n: 0, gap: 0 }, fr = d('framesDecoded');
+  st.dec = Math.round(fr / dt);
   logLine([hhmmss(), tag, `${i.frameWidth || 0}x${i.frameHeight || 0}`, `${(d('bytesReceived') * 8 / dt / 1e6).toFixed(1)}M`,
     `empf=${Math.round(d('framesReceived') / dt)} dek=${Math.round(fr / dt)} angez=${Math.round(r.n / dt)} lücke=${Math.round(r.gap)}ms weg=${d('framesDropped')}`,
     `stock=${d('freezeCount')}x/${Math.round(d('totalFreezesDuration') * 1000)}ms`,
@@ -430,9 +431,10 @@ export function streamLogSend(st, tag, rep, track, extra = '') {
   if (!p) return;
   const dt = (o.timestamp - p.timestamp) / 1000; if (dt <= 0) return;
   const d = k => (o[k] || 0) - (p[k] || 0), fe = d('framesEncoded');
+  st.game = ns?.game && pn ? Math.round((ns.game - pn.game) / dt) : 0; // so viele Bilder malt das Spiel selbst pro Sekunde
   logLine([hhmmss(), tag + '-senden', `${o.frameWidth || 0}x${o.frameHeight || 0}`, `${(d('bytesSent') * 8 / dt / 1e6).toFixed(1)}M ziel=${((o.targetBitrate || 0) / 1e6).toFixed(1)}M ${codecName(rep, o)}`,
     `kodiert=${Math.round(fe / dt)} qp=${fe ? Math.round(d('qpSum') / fe) : '-'} encMs=${fe ? (d('totalEncodeTime') / fe * 1000).toFixed(1) : '-'} lim=${o.qualityLimitationReason}`,
-    ns && pn ? `aufnahme=${Math.round((ns.in - pn.in) / dt)} neu=${Math.round((ns.neu - pn.neu) / dt)} weg=${ns.drop - pn.drop} umweg=${Math.round(((ns.hop || 0) - (pn.hop || 0)) / Math.max(1, ns.in - pn.in))}ms` : '',
+    ns && pn ? `${ns.game ? `spiel=${st.game} ` : ''}aufnahme=${Math.round((ns.in - pn.in) / dt)} neu=${Math.round((ns.neu - pn.neu) / dt)} weg=${ns.drop - pn.drop} umweg=${Math.round(((ns.hop || 0) - (pn.hop || 0)) / Math.max(1, ns.in - pn.in))}ms` : '',
     ri ? `verlust=${Math.round((ri.fractionLost || 0) * 100)}% rtt=${Math.round((ri.roundTripTime || 0) * 1000)}ms` : '', extra].join(' '));
   return Math.round(fe / dt); // gesendete Bilder pro Sekunde
 }
@@ -957,7 +959,7 @@ export async function gpuScreenTrack(src, q) {
   const hdr = new Uint8Array(16), dv = new DataView(hdr.buffer);
   let hn = 0, frame = null, fn = 0, need = 0, w = 0, h = 0;
   const cs = { primaries: 'bt709', transfer: 'bt709', matrix: 'bt709', fullRange: false };
-  const st = gen.nyxStats = { in: 0, neu: 0, out: 0, drop: 0, lastFull: performance.now() }; // in = alle Bilder, neu = davon keine Wiederholung
+  const st = gen.nyxStats = { in: 0, neu: 0, out: 0, drop: 0, game: 0, lastFull: performance.now() }; // in = alle Bilder, neu = davon keine Wiederholung, game = vom Spiel gemalt
   const push = vf => {
     st.in++;
     if (stopped || pending > 2) { st.drop++; vf.close(); return; }
@@ -991,7 +993,8 @@ export async function gpuScreenTrack(src, q) {
             hdr.set(value.subarray(off, off + take), hn); hn += take; off += take;
             if (hn < 16) break;
             hn = 0;
-            const type = dv.getInt32(4, true); w = dv.getInt32(8, true); h = dv.getInt32(12, true);
+            const type = hdr[4]; w = dv.getInt32(8, true); h = dv.getInt32(12, true);
+            st.game += dv.getUint16(5, true); // nur beim Spielen gezählt, sonst 0
             if (type === 1) { emit(1); continue; }
             if (type === 0) st.neu++;
             need = w * h * 3 / 2;

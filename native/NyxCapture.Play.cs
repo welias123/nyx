@@ -47,7 +47,7 @@ namespace Nyx
             GameWnd.RECT v; IntPtr monitor;
             if (!game.View(out v, out monitor)) return;
             var own = new List<IntPtr>(); // alles, was am Ende freigegeben werden muss
-            FastCopy fast = null; Shrink shrink = null; SlowCopy slow = null, probe = null;
+            FastCopy fast = null; Shrink shrink = null; SlowCopy slow = null, probe = null; Belt belt = null;
             try
             {
                 // ---------- Bildschirm finden, auf dem das Spiel läuft ----------
@@ -87,7 +87,7 @@ namespace Nyx
                 // ---------- Schneller Weg (NyxCopy.cs), sonst über den Video-Prozessor ----------
                 if (fastFails < 3)
                 {
-                    fast = new FastCopy(adapter, cw, ch);
+                    fast = new FastCopy(adapter, cw, ch, fps > 60 ? Belt.SLOTS : 1);
                     if (fast.Error != null) { Console.Error.WriteLine("LANGSAM " + fast.Error); Console.Error.Flush(); fastFails = 3; fast.Dispose(); fast = null; }
                     else shrink = new Shrink(cw, ch, tw, th);
                 }
@@ -109,14 +109,20 @@ namespace Nyx
                 {
                     double w0 = clock.Elapsed.TotalMilliseconds;
                     if (playStat) age.Add((Stopwatch.GetTimestamp() - made) * 1000.0 / Stopwatch.Frequency);
-                    Stamp(buf, made * 1000.0 / Stopwatch.Frequency);
-                    stdout.Write(buf, 0, buf.Length); stdout.Flush();
+                    Stamp(buf, made * 1000.0 / Stopwatch.Frequency); Count(buf);
+                    lock (outLock) { stdout.Write(buf, 0, buf.Length); stdout.Flush(); }
                     have = true; lastOut = clock.Elapsed.TotalMilliseconds;
                     if (playStat) wr.Add(lastOut - w0);
                 };
+                if (fps > 60 && fast != null && probe == null) belt = new Belt(fast, shrink, stdout, tw, th); // bei 60 FPS reicht die Zeit auch nacheinander
                 while (true)
                 {
                     double now = clock.Elapsed.TotalMilliseconds;
+                    if (belt != null)
+                    {
+                        if (belt.Lost) throw new System.IO.IOException(); // Nyx liest nicht mehr
+                        if (belt.Sent > 0) { have = true; lastOut = Math.Max(lastOut, now - belt.SinceOut); }
+                    }
                     if (now - lastCheck >= 80)
                     {
                         lastCheck = now;
@@ -136,15 +142,18 @@ namespace Nyx
                     {
                         // Ab jetzt zählt das nächste neue Bild: warten, bis es da ist, und sofort los
                         double wait = slow != null && slow.InFlight > 0 ? 1 : have ? lastOut + interval * 1.5 - now : 50;
+                        if (belt != null && !belt.Idle) wait = Math.Max(wait, 2); // gerade ist noch ein Bild unterwegs
                         IntPtr res; int hr = acquire(dup, (uint)Math.Max(0, Math.Min(50, Math.Ceiling(wait))), info, out res);
                         if (hr >= 0)
                         {
-                            long t = Marshal.ReadInt64(info, 0), t0 = Stopwatch.GetTimestamp(); bool ok = false, broken = false, compare = false;
+                            long t = Marshal.ReadInt64(info, 0), t0 = Stopwatch.GetTimestamp(); bool ok = false, broken = false, compare = false; int slot = 0;
+                            Interlocked.Add(ref drawn, Marshal.ReadInt32(info, 16)); // so viele Bilder hat das Spiel seit dem letzten Mal gemalt
                             if (!hidden) hidden = game.Covered(v); // gerade weggewechselt? Dann darf schon dieses Bild nicht mehr raus
                             IntPtr tex = t != 0 && res != IntPtr.Zero && !hidden ? QI(res, IID_Tex2D) : IntPtr.Zero;
                             if (tex != IntPtr.Zero)
                             {
-                                if (fast != null)
+                                if (belt != null) { ok = fast.Get(tex, box, 500, slot = belt.Free()); broken = !ok; }
+                                else if (fast != null)
                                 {
                                     ok = fast.Get(tex, box, 500); broken = !ok;
                                     compare = ok && probe != null && now >= probeAt && probe.Start(tex, box, t);
@@ -159,7 +168,12 @@ namespace Nyx
                             {
                                 now = clock.Elapsed.TotalMilliseconds;
                                 nextSend = Math.Max(nextSend, now - interval) + interval; // im Schnitt nie mehr als die gewählten FPS
-                                if (fast != null)
+                                if (belt != null)
+                                {
+                                    if (playStat) got.Add((Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency);
+                                    belt.Put(slot, t);
+                                }
+                                else if (fast != null)
                                 {
                                     long t1 = Stopwatch.GetTimestamp();
                                     fixed (byte* d = buf) shrink.Run(fast.Data, fast.Pitch, d + 16);
@@ -172,35 +186,113 @@ namespace Nyx
                                     }
                                     if (playStat) { got.Add((t1 - t0) * 1000.0 / Stopwatch.Frequency); calc.Add((Stopwatch.GetTimestamp() - t1) * 1000.0 / Stopwatch.Frequency); }
                                     send(t);
+                                    if (fps > 60 && probe == null) belt = new Belt(fast, shrink, stdout, tw, th); // das Bild stimmt: ab jetzt alles gleichzeitig
                                 }
                             }
                         }
                         else if (hr != WAIT_TIMEOUT) return; // Auflösung/Vollbild gewechselt → neu aufbauen
                     }
                     long born; while (slow != null && slow.Take(buf, out born)) send(born);
-                    if (have && (slow == null || slow.InFlight == 0) && clock.Elapsed.TotalMilliseconds - lastOut >= interval * 1.5)
+                    if (have && (slow == null || slow.InFlight == 0) && (belt == null || belt.Idle) && clock.Elapsed.TotalMilliseconds - (belt == null ? lastOut : Math.Max(lastOut, clock.Elapsed.TotalMilliseconds - belt.SinceOut)) >= interval * 1.5)
                     {
                         Stamp(rep, Stopwatch.GetTimestamp() * 1000.0 / Stopwatch.Frequency);
-                        stdout.Write(rep, 0, 16); stdout.Flush(); reps++;
+                        lock (outLock) { stdout.Write(rep, 0, 16); stdout.Flush(); } reps++;
                         lastOut = clock.Elapsed.TotalMilliseconds;
                     }
                     if (playStat && now >= statAt)
                     {
                         statAt = now + 2000;
                         Func<List<double>, string> q = l => { if (l.Count == 0) return "-"; l.Sort(); string r = string.Format("{0:0.0}/{1:0.0}", l[l.Count / 2], l[(int)(l.Count * .95)]); l.Clear(); return r; };
-                        Console.Error.WriteLine("STAT weg=" + (fast != null ? "schnell" : "langsam") + " bilder=" + age.Count / 2 + " wiederholt=" + reps / 2 + " alter=" + q(age) + " holen=" + q(got) + " rechnen=" + q(calc) + " schreiben=" + q(wr) + " verdeckt=" + hidden);
+                        if (belt != null) belt.Stats(age, calc, wr);
+                        Console.Error.WriteLine("STAT weg=" + (belt != null ? "schnell3" : fast != null ? "schnell" : "langsam") + " ausgelassen=" + (belt != null ? belt.Skipped : 0) + " bilder=" + age.Count / 2 + " wiederholt=" + reps / 2 + " alter=" + q(age) + " holen=" + q(got) + " rechnen=" + q(calc) + " schreiben=" + q(wr) + " verdeckt=" + hidden);
                         reps = 0;
                     }
                 }
             }
             finally
             {
+                if (belt != null) belt.Dispose(); // zuerst: benutzt die Puffer von beiden
                 if (shrink != null) shrink.Dispose();
                 if (fast != null) fast.Dispose();
                 if (slow != null) slow.Dispose();
                 if (probe != null) probe.Dispose();
                 for (int i = own.Count - 1; i >= 0; i--) Rel(own[i]);
             }
+        }
+
+        static readonly object outLock = new object(); // nie zwei Bilder gleichzeitig in die Ausgabe
+        static int drawn, told;                        // vom Spiel gemalte Bilder: insgesamt und schon gemeldet
+        // Steht im Kopf neben der Art vom Bild (untere 8 Bit): So sieht Nyx, ob das Spiel selbst nicht mehr Bilder schafft
+        static void Count(byte[] b)
+        {
+            int d = Volatile.Read(ref drawn), n = Math.Max(0, Math.Min(0xFFFF, d - told)); told = d;
+            b[5] = (byte)n; b[6] = (byte)(n >> 8);
+        }
+
+        // Der schnelle Weg in drei Schritten, die gleichzeitig laufen: Während ein Bild verkleinert wird, holt die Aufnahme schon das nächste,
+        // und das davor geht raus. Nacheinander reichte das beim Zocken nur für rund 75 Bilder pro Sekunde.
+        // Zwischen den Schritten wartet immer nur das NEUESTE Bild: Kommt ein Schritt nicht nach, fällt das ältere weg, statt dass sich etwas staut.
+        sealed unsafe class Belt : IDisposable
+        {
+            public const int SLOTS = 3; // einer wird gefüllt, einer gelesen, einer wartet
+            sealed class Relay
+            {
+                readonly AutoResetEvent bell = new AutoResetEvent(false); readonly object key = new object(); int ready = -1, busy = -1; bool quit; public int Skipped;
+                public int Free() { lock (key) { for (int i = 0; i < SLOTS; i++) if (i != ready && i != busy) return i; } return 0; }
+                public void Put(int i) { lock (key) { if (ready >= 0) Skipped++; ready = i; } bell.Set(); }
+                public int Take()
+                {
+                    while (true)
+                    {
+                        lock (key) { busy = -1; if (quit) return -1; if (ready >= 0) { busy = ready; ready = -1; return busy; } }
+                        bell.WaitOne();
+                    }
+                }
+                public bool Idle { get { lock (key) return ready < 0 && busy < 0; } }
+                public void Stop() { lock (key) quit = true; bell.Set(); }
+            }
+            readonly Relay shots = new Relay(), done = new Relay();
+            readonly long[] shotAt = new long[SLOTS], doneAt = new long[SLOTS]; readonly byte[][] outs = new byte[SLOTS][];
+            readonly Thread calc, write; readonly List<double> sAge = new List<double>(), sCalc = new List<double>(), sWrite = new List<double>();
+            long outAt; int sent; volatile bool lost;
+            public bool Lost { get { return lost; } }
+            public int Sent { get { return Volatile.Read(ref sent); } }
+            public double SinceOut { get { return (Stopwatch.GetTimestamp() - Volatile.Read(ref outAt)) * 1000.0 / Stopwatch.Frequency; } }
+            public int Skipped { get { return shots.Skipped + done.Skipped; } }
+            public bool Idle { get { return shots.Idle && done.Idle; } }
+            public int Free() { return shots.Free(); }
+            public void Put(int slot, long made) { shotAt[slot] = made; shots.Put(slot); }
+
+            public Belt(FastCopy fast, Shrink shrink, System.IO.Stream to, int tw, int th)
+            {
+                for (int i = 0; i < SLOTS; i++) WriteHead(outs[i] = new byte[16 + tw * th * 3 / 2], 0, tw, th);
+                calc = new Thread(() =>
+                {
+                    int s; while ((s = shots.Take()) >= 0)
+                    {
+                        int o = done.Free(); long t0 = Stopwatch.GetTimestamp();
+                        fixed (byte* d = outs[o]) shrink.Run(fast.At(s), fast.Pitch, d + 16);
+                        doneAt[o] = shotAt[s]; Note(sCalc, t0);
+                        done.Put(o);
+                    }
+                }) { IsBackground = true, Priority = ThreadPriority.Highest };
+                write = new Thread(() =>
+                {
+                    int o; while ((o = done.Take()) >= 0)
+                    {
+                        byte[] b = outs[o]; long t0 = Stopwatch.GetTimestamp();
+                        Note(sAge, doneAt[o]); Stamp(b, doneAt[o] * 1000.0 / Stopwatch.Frequency); Count(b);
+                        try { lock (outLock) { to.Write(b, 0, b.Length); to.Flush(); } } catch (System.IO.IOException) { lost = true; return; }
+                        Volatile.Write(ref outAt, Stopwatch.GetTimestamp()); Interlocked.Increment(ref sent); Note(sWrite, t0);
+                    }
+                }) { IsBackground = true, Priority = ThreadPriority.Highest };
+                Volatile.Write(ref outAt, Stopwatch.GetTimestamp());
+                calc.Start(); write.Start();
+            }
+            void Note(List<double> l, long since) { if (playStat) lock (sAge) l.Add((Stopwatch.GetTimestamp() - since) * 1000.0 / Stopwatch.Frequency); }
+            public void Stats(List<double> age, List<double> c, List<double> w) { lock (sAge) { age.AddRange(sAge); c.AddRange(sCalc); w.AddRange(sWrite); sAge.Clear(); sCalc.Clear(); sWrite.Clear(); } }
+            // Das Umrechnen liest aus Puffern, die gleich freigegeben werden: Darauf wird gewartet. Das Schreiben braucht nur eigenen Speicher
+            public void Dispose() { shots.Stop(); calc.Join(); done.Stop(); write.Join(200); }
         }
 
         // Liefert der schnelle Weg auf dieser Grafikkarte wirklich dasselbe Bild? 1 = ja, -1 = nein, 0 = noch nicht zu sagen

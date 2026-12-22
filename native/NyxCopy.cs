@@ -46,14 +46,16 @@ namespace Nyx
         public readonly int Pitch;      // Bytes pro Zeile
         public IntPtr Data;             // das zuletzt geholte Bild (BGRA)
 
-        IntPtr dev, queue, alloc, list, fence, buffer, dst, src, lists;
+        IntPtr dev, queue, alloc, list, fence, src, lists;
+        readonly IntPtr[] buffer, dst, all; // mehrere Zielpuffer: Während eins umgerechnet wird, kommt schon das nächste Bild (nur beim Spielen)
         ulong tick; bool stuck;
         readonly AutoResetEvent ready = new AutoResetEvent(false);
         readonly HrFn allocReset, close; readonly ResetFn reset; readonly CopyTexFn copy; readonly ExecFn exec; readonly SignalFn signal; readonly DoneFn done; readonly EventFn notify; readonly OpenFn open;
 
-        public FastCopy(IntPtr adapter, int w, int h)
+        public FastCopy(IntPtr adapter, int w, int h, int slots = 1)
         {
             Pitch = (w * 4 + 255) & ~255;
+            buffer = new IntPtr[slots]; dst = new IntPtr[slots]; all = new IntPtr[slots];
             Guid g = DEVICE; int hr = D3D12CreateDevice(adapter, 0xb000, ref g, out dev);
             if (hr < 0) { Error = "Direct3D 12 0x" + hr.ToString("X8"); return; }
             IntPtr d = Mem(16); Marshal.WriteInt32(d, 0, COPY); Marshal.WriteInt32(d, 4, HIGH);
@@ -68,13 +70,17 @@ namespace Nyx
             Marshal.WriteInt32(heap, 0, READBACK);
             Marshal.WriteInt32(rd, 0, 1); Marshal.WriteInt64(rd, 16, (long)Pitch * h); Marshal.WriteInt32(rd, 24, 1);
             Marshal.WriteInt16(rd, 28, 1); Marshal.WriteInt16(rd, 30, 1); Marshal.WriteInt32(rd, 36, 1); Marshal.WriteInt32(rd, 44, 1);
-            g = RESOURCE; hr = Fn<ResFn>(dev, 27)(dev, heap, 0, rd, COPY_DEST, IntPtr.Zero, ref g, out buffer);
+            for (int i = 0; i < slots && hr >= 0; i++)
+            {
+                g = RESOURCE; hr = Fn<ResFn>(dev, 27)(dev, heap, 0, rd, COPY_DEST, IntPtr.Zero, ref g, out buffer[i]);
+                if (hr < 0 || (hr = Fn<MapFn>(buffer[i], 8)(buffer[i], 0, IntPtr.Zero, out all[i])) < 0) break;
+                // D3D12_TEXTURE_COPY_LOCATION: Ziel = Puffer mit fester Zeilenlänge, Quelle = Bildschirm-Bild
+                IntPtr t = dst[i] = Mem(48); Marshal.WriteIntPtr(t, 0, buffer[i]); Marshal.WriteInt32(t, 8, 1);
+                Marshal.WriteInt32(t, 24, BGRA); Marshal.WriteInt32(t, 28, w); Marshal.WriteInt32(t, 32, h); Marshal.WriteInt32(t, 36, 1); Marshal.WriteInt32(t, 40, Pitch);
+            }
             Marshal.FreeHGlobal(heap); Marshal.FreeHGlobal(rd);
-            if (hr < 0 || (hr = Fn<MapFn>(buffer, 8)(buffer, 0, IntPtr.Zero, out Data)) < 0) { Error = "Puffer 0x" + hr.ToString("X8"); return; }
-
-            // D3D12_TEXTURE_COPY_LOCATION: Ziel = Puffer mit fester Zeilenlänge, Quelle = Bildschirm-Bild
-            dst = Mem(48); Marshal.WriteIntPtr(dst, 0, buffer); Marshal.WriteInt32(dst, 8, 1);
-            Marshal.WriteInt32(dst, 24, BGRA); Marshal.WriteInt32(dst, 28, w); Marshal.WriteInt32(dst, 32, h); Marshal.WriteInt32(dst, 36, 1); Marshal.WriteInt32(dst, 40, Pitch);
+            if (hr < 0) { Error = "Puffer 0x" + hr.ToString("X8"); return; }
+            Data = all[0];
             src = Mem(48); lists = Mem(8); Marshal.WriteIntPtr(lists, 0, list);
 
             allocReset = Fn<HrFn>(alloc, 8); close = Fn<HrFn>(list, 9); reset = Fn<ResetFn>(list, 10); copy = Fn<CopyTexFn>(list, 16);
@@ -83,7 +89,8 @@ namespace Nyx
         }
 
         // Ausschnitt vom Bildschirm-Bild holen und warten, bis er da ist. false = dieser Weg geht hier nicht.
-        public bool Get(IntPtr tex, IntPtr box, int maxMs)
+        public IntPtr At(int slot) { return all[slot]; }
+        public bool Get(IntPtr tex, IntPtr box, int maxMs, int slot = 0)
         {
             Guid g = DXGI_RESOURCE1; IntPtr shared, handle, res;
             if (Fn<QiFn>(tex, 0)(tex, ref g, out shared) < 0) return false;
@@ -94,7 +101,7 @@ namespace Nyx
             if (hr < 0) return false;
             allocReset(alloc); reset(list, alloc, IntPtr.Zero);
             Marshal.WriteIntPtr(src, 0, res);
-            copy(list, dst, 0, 0, 0, src, box);
+            copy(list, dst[slot], 0, 0, 0, src, box);
             bool ok = close(list) >= 0;
             if (ok)
             {
@@ -111,9 +118,12 @@ namespace Nyx
         public void Dispose()
         {
             if (stuck) return; // die Grafikkarte arbeitet vielleicht noch damit
-            foreach (IntPtr o in new[] { buffer, fence, list, alloc, queue, dev }) if (o != IntPtr.Zero) Fn<RelFn>(o, 2)(o);
-            foreach (IntPtr p in new[] { dst, src, lists }) if (p != IntPtr.Zero) Marshal.FreeHGlobal(p);
-            buffer = fence = list = alloc = queue = dev = dst = src = lists = Data = IntPtr.Zero;
+            foreach (IntPtr o in buffer) if (o != IntPtr.Zero) Fn<RelFn>(o, 2)(o);
+            foreach (IntPtr o in new[] { fence, list, alloc, queue, dev }) if (o != IntPtr.Zero) Fn<RelFn>(o, 2)(o);
+            foreach (IntPtr p in dst) if (p != IntPtr.Zero) Marshal.FreeHGlobal(p);
+            foreach (IntPtr p in new[] { src, lists }) if (p != IntPtr.Zero) Marshal.FreeHGlobal(p);
+            for (int i = 0; i < all.Length; i++) buffer[i] = dst[i] = all[i] = IntPtr.Zero;
+            fence = list = alloc = queue = dev = src = lists = Data = IntPtr.Zero;
             ready.Close();
         }
     }

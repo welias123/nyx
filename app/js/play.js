@@ -236,7 +236,10 @@ function onInput(p, [k, v, at, extra]) {
   else if (k === 'k') put({ k, c: v, d: extra ? 1 : 0 });
   else if (k === 'r') put({ k });
   else if (k === 'b') put({ k: 'p' }); // Lebenszeichen
-  else if (k === 'q' && p.pace) p.pace.q = Math.max(0, Number(v) || 0); // so spät kommen die Bilder an (nur fürs Protokoll)
+  else if (k === 'q' && p.pace) { // so spät kommen die Bilder an, so viele sieht der Spieler, und so viele kann sein Monitor zeigen
+    p.pace.q = Math.max(0, Number(v) || 0);
+    if (extra !== undefined) p.far = { fps: Math.round(Number(at)) || 0, hz: Math.round(Number(extra)) || 0 };
+  }
 }
 // Zeiger, Spiel vorne/hinten, Größe … von NyxInput.exe → zum Spieler
 desktop?.play?.onGame(line => {
@@ -430,7 +433,16 @@ function openView(p) {
   const lag = newLag();
   const seen = (t, m) => { if (ac.signal.aborted) return; lag.add(m.receiveTime ?? t, m.rtpTimestamp ?? t * 90); video.requestVideoFrameCallback(seen); };
   video.requestVideoFrameCallback(seen);
-  const report = setInterval(() => { const q = lag.take(performance.now()); if (q != null) send(p.in, ['q', q]); }, 1000);
+  const report = setInterval(() => { const q = lag.take(performance.now()); if (q != null) send(p.in, ['q', q, p.seen || 0, hz]); }, 1000);
+  // Wie viele Bilder pro Sekunde kann dieser Monitor zeigen? Einmal kurz mitzählen, sobald das Vollbild steht
+  let hz = 0, ticks = 0, from = 0;
+  const count = t => {
+    if (ac.signal.aborted) return;
+    if (!ticks++) from = t;
+    if (t - from < 1000) return requestAnimationFrame(count);
+    hz = Math.round((ticks - 1) * 1000 / (t - from));
+  };
+  setTimeout(() => requestAnimationFrame(count), 4000);
   audio.volume = settings.playVol / 100;
   if (settings.outputDevice !== 'default') audio.setSinkId?.(settings.outputDevice).catch(() => {});
   document.body.append(v);
@@ -443,7 +455,7 @@ function openView(p) {
       (e.track.kind === 'video' ? video : audio).srcObject = new MediaStream([e.track]);
     },
     ping: t => { $v('.play-ping').textContent = t; },
-    fps: n => { const f = $v('.play-fps'); f.hidden = false; f.textContent = `${n} FPS`; },
+    fps: (n, got) => { const f = $v('.play-fps'); f.hidden = false; f.textContent = `${n} FPS${hz && hz < 90 && got > hz * 1.1 ? ` · Monitor ${hz} Hz` : ''}`; }, // es kommt mehr an, als er zeigen kann
     close: () => {
       ac.abort(); clearInterval(beat); clearInterval(report); clearTimeout(moveT); clearTimeout(echoT);
       if (caught()) document.exitPointerLock();
@@ -484,12 +496,12 @@ async function watch(p) {
   const line = all.get([...all.values()].find(r => r.type === 'transport')?.selectedCandidatePairId);
   if (line?.currentRoundTripTime != null) p.ping = Math.round(line.currentRoundTripTime * 1000);
   if (p.role === 'owner') {
-    p.shown = streamLogSend(p.log ||= {}, 'Spielen', all, p.vt, p.pace ? `deckel=${(p.pace.cap / 1e6).toFixed(1)}M stau=${Math.round(p.pace.q)}ms${p.pace.saved ? ` rettung=${p.pace.saved}` : ''}` : '') ?? p.shown;
+    p.shown = streamLogSend(p.log ||= {}, 'Spielen', all, p.vt, p.pace ? `deckel=${(p.pace.cap / 1e6).toFixed(1)}M stau=${Math.round(p.pace.q)}ms${p.pace.saved ? ` rettung=${p.pace.saved}` : ''}${p.far ? ` freund=${p.far.fps}/${p.far.hz}Hz` : ''}` : '') ?? p.shown;
     av1SendCheck(p.log, all);
     emit('play');
   } else {
     const fps = streamLogRecv(p.log ||= {}, 'Spielen', all, all, p.view.video);
-    if (fps != null) p.view.fps(fps);
+    if (fps != null) p.view.fps(p.seen = fps, p.log.dec);
     av1RecvCheck(p.log, all, p.ctx);
     if (p.ping != null) p.view.ping(`· Ping ${p.ping} ms`);
   }
@@ -510,6 +522,10 @@ function end(msg, tell = true) {
 }
 
 // Kleine Leiste in Nyx, solange ein Freund auf deinem PC spielt
+// Kommt der Stream nicht auf 120 FPS, obwohl Nyx könnte, steht im Balken, woran es liegt
+const brake = (p, n) => (p.fps < 120 || p.shown == null ? ''
+  : p.log.game && p.log.game < 110 && p.shown > p.log.game * .9 ? ` · ${p.game.name} selbst: ${p.log.game} FPS`
+  : p.far?.hz && p.far.hz < 90 ? ` · Monitor von ${n}: ${p.far.hz} Hz` : '');
 let pill = null;
 on('play', () => {
   const p = P?.role === 'owner' ? P : null;
@@ -522,7 +538,7 @@ on('play', () => {
   }
   const n = nameFor(p.uid);
   pill.querySelector('span').textContent = !p.live ? `Warte auf ${n} …` : !p.startedAt ? `Verbinde mit ${n} …`
-    : p.front === false ? `Klick wieder in ${p.game.name}, damit ${n} weiterspielen kann` : `${n} spielt ${p.game.name}${p.shown != null ? ` · ${p.shown} FPS` : ''}${p.ping != null ? ` · Ping ${p.ping} ms` : ''}`;
+    : p.front === false ? `Klick wieder in ${p.game.name}, damit ${n} weiterspielen kann` : `${n} spielt ${p.game.name}${p.shown != null ? ` · ${p.shown} FPS` : ''}${p.ping != null ? ` · Ping ${p.ping} ms` : ''}${brake(p, n)}`;
 });
 
 export const playBtn = attr => (desktop?.play ? `<button class="ctrl play" ${attr}="play" title="Play Game by Stream: Freund auf deinem PC spielen lassen">${icon('gamepad')}</button>` : '');
