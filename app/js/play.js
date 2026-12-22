@@ -17,7 +17,7 @@ import { resolveGame } from './activity.js';
 import { remoteBusy, canPlay } from './remote.js';
 import { qualityOf, gpuScreenTrack, systemAudioTrack, setEncoding, preferH264, boostSdp, streamLogSend, streamLogRecv, uploadNeed } from './call.js';
 import { pickCodec, av1SendCheck, av1RecvCheck, tune } from './codec.js';
-import { newPace, heard, check, newLag, PLAY_BR } from './playrate.js';
+import { newPace, check, newLag, PLAY_BR } from './playrate.js';
 import * as snd from './sounds.js';
 
 let P = null;       // laufendes Spiel: { role: 'owner' | 'player', uid, ctx, game, live, pc, in, mv, … }
@@ -175,8 +175,8 @@ function connect(p) {
       p.startedAt = Date.now();
       snd.join();
       if (p.role === 'owner') {
-        p.pace = newPace(PLAY_BR, Number(localStorage.getItem('nyx.playRate')));
-        setEncoding(p.sender, p.br = p.pace.cap, 60, 'maintain-framerate-and-resolution').then(() => { if (P === p) p.pacer = setInterval(() => pacing(p), 200); });
+        p.pace = newPace(PLAY_BR);
+        setEncoding(p.sender, p.br = p.pace.cap, 60, 'maintain-framerate-and-resolution').then(() => { if (P === p) p.pacer = setInterval(() => pacing(p), 1000); });
         toast(`${nameFor(p.uid)} spielt jetzt ${p.game.name}. Beenden: oben im Balken oder Strg+Alt+S.`, 'info', 6000);
       }
     }
@@ -231,7 +231,7 @@ function onInput(p, [k, v, at, extra]) {
   else if (k === 'k') put({ k, c: v, d: extra ? 1 : 0 });
   else if (k === 'r') put({ k });
   else if (k === 'b') put({ k: 'p' }); // Lebenszeichen
-  else if (k === 'q' && p.pace) setRate(p, heard(p.pace, performance.now(), Math.max(0, Number(v) || 0), Math.max(0, Number(at) || 0) * 1000)); // Staut es sich?
+  else if (k === 'q' && p.pace) p.pace.q = Math.max(0, Number(v) || 0); // so spät kommen die Bilder an (nur fürs Protokoll)
 }
 // Zeiger, Spiel vorne/hinten, Größe … von NyxInput.exe → zum Spieler
 desktop?.play?.onGame(line => {
@@ -420,18 +420,11 @@ function openView(p) {
     const t = p.weak ? 'Verbindung hakt …' : !front ? `${nameFor(p.uid)} hat das Spiel gerade nicht vorne` : !video.videoWidth ? 'Verbinde …' : '';
     $v('.play-info').textContent = t; $v('.play-info').hidden = !t;
   };
-  // Dem Besitzer 10-mal pro Sekunde melden, ob die Bilder später ankommen als nötig und wie viel ankommt (kbit/s)
-  const lag = newLag(); let got = 0, old = null;
+  // Dem Besitzer jede Sekunde melden, wie viel später als im besten Fall die Bilder ankommen (steht dann in seinem Protokoll)
+  const lag = newLag();
   const seen = (t, m) => { if (ac.signal.aborted) return; lag.add(m.receiveTime ?? t, m.rtpTimestamp ?? t * 90); video.requestVideoFrameCallback(seen); };
   video.requestVideoFrameCallback(seen);
-  const report = setInterval(() => { const q = lag.take(performance.now()); if (q != null) send(p.in, ['q', q, got]); }, 100);
-  const meter = setInterval(async () => {
-    let r; (await p.pc?.getStats().catch(() => null))?.forEach(x => { if (x.type === 'inbound-rtp' && x.kind === 'video') r = x; });
-    if (!r) return;
-    const n = { t: r.timestamp, b: r.bytesReceived + (r.headerBytesReceived || 0) + (r.fecBytesReceived || 0) };
-    if (old && n.t > old.t) got = Math.round((n.b - old.b) * 8 / (n.t - old.t));
-    old = n;
-  }, 500);
+  const report = setInterval(() => { const q = lag.take(performance.now()); if (q != null) send(p.in, ['q', q]); }, 1000);
   audio.volume = settings.playVol / 100;
   if (settings.outputDevice !== 'default') audio.setSinkId?.(settings.outputDevice).catch(() => {});
   document.body.append(v);
@@ -445,7 +438,7 @@ function openView(p) {
     },
     ping: t => { $v('.play-ping').textContent = t; },
     close: () => {
-      ac.abort(); clearInterval(beat); clearInterval(report); clearInterval(meter); clearTimeout(moveT); clearTimeout(echoT);
+      ac.abort(); clearInterval(beat); clearInterval(report); clearTimeout(moveT); clearTimeout(echoT);
       if (caught()) document.exitPointerLock();
       if (document.fullscreenElement === v) document.exitFullscreen().catch(() => {});
       navigator.keyboard?.unlock?.();
@@ -457,10 +450,9 @@ function openView(p) {
 }
 
 // ---------- Bitrate, Ping, Protokoll ----------
-// Besitzer: volle Bitrate, außer es staut sich wirklich (playrate.js)
+// Besitzer: volle Bitrate, außer es staut sich sekundenlang (playrate.js)
 function setRate(p, br) {
   if (P !== p) return;
-  p.vt.nyxHold = p.pace.hold;
   if (Math.abs(br / p.br - 1) < .03 && !p.pace.small === !p.small) return;
   p.br = br; p.small = p.pace.small;
   tune(p.sender, s => { s.encodings[0].maxBitrate = br; s.encodings[0].scaleResolutionDownBy = p.small ? 1.5 : 1; }).catch(() => {});
@@ -493,7 +485,6 @@ function end(msg, tell = true) {
   if (!p) return;
   P = null;
   clearTimeout(p.timer); clearInterval(p.stats); clearInterval(p.pacer);
-  if (p.pace && Date.now() - p.startedAt > 15000) localStorage.setItem('nyx.playRate', Math.round(p.pace.top)); // damit fängt es beim nächsten Mal an
   if (tell) p.ctx.send({ t: 'pg', a: 'off' });
   if (p.role === 'owner') { desktop.remote.stop(); if (p.vt) p.vt.onended = null; p.vt?.stop(); p.at?.stop(); } else p.view.close();
   try { p.pc?.close(); } catch {}

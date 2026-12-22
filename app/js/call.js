@@ -430,7 +430,7 @@ export function streamLogSend(st, tag, rep, track, extra = '') {
   const d = k => (o[k] || 0) - (p[k] || 0), fe = d('framesEncoded');
   logLine([hhmmss(), tag + '-senden', `${o.frameWidth || 0}x${o.frameHeight || 0}`, `${(d('bytesSent') * 8 / dt / 1e6).toFixed(1)}M ziel=${((o.targetBitrate || 0) / 1e6).toFixed(1)}M ${codecName(rep, o)}`,
     `kodiert=${Math.round(fe / dt)} qp=${fe ? Math.round(d('qpSum') / fe) : '-'} encMs=${fe ? (d('totalEncodeTime') / fe * 1000).toFixed(1) : '-'} lim=${o.qualityLimitationReason}`,
-    ns && pn ? `aufnahme=${Math.round((ns.in - pn.in) / dt)} neu=${Math.round((ns.neu - pn.neu) / dt)} weg=${ns.drop - pn.drop}` : '',
+    ns && pn ? `aufnahme=${Math.round((ns.in - pn.in) / dt)} neu=${Math.round((ns.neu - pn.neu) / dt)} weg=${ns.drop - pn.drop} umweg=${Math.round(((ns.hop || 0) - (pn.hop || 0)) / Math.max(1, ns.in - pn.in))}ms` : '',
     ri ? `verlust=${Math.round((ri.fractionLost || 0) * 100)}% rtt=${Math.round((ri.roundTripTime || 0) * 1000)}ms` : '', extra].join(' '));
 }
 // Was bremst den Streamer gerade? Wird den Zuschauern mitgeschickt (nur wenn es sich ändert).
@@ -966,11 +966,11 @@ export async function gpuScreenTrack(src, q) {
   // Mit der Ankunftszeit läuft das Bild beim Zuschauer ungleichmäßig.
   let capAt = null, cap = 0, shift = Infinity, stamp = 0, full = false;
   const emit = type => {
-    if (performance.now() < (gen.nyxHold || 0)) return;         // Notbremse beim Spielen (playrate.js)
     const t = dv.getUint32(0, true);
     cap += capAt == null ? 0 : (t - capAt) | 0; capAt = t;      // Uhr der Aufnahme (µs), läuft alle 71 Minuten über
     shift = Math.min(shift, performance.now() * 1000 - cap);    // kürzester Weg von der Aufnahme bis hierher
     const timestamp = stamp = Math.round(Math.max(stamp + 1000, cap + shift));
+    st.hop = (st.hop || 0) + performance.now() - (cap + shift) / 1000; // Umweg gegenüber dem schnellsten Bild (ms, fürs Protokoll)
     if (type === 1 && !full) return;                            // 1 = nichts Neues, letztes Bild nochmal
     if (type !== 1) { full = true; st.lastFull = performance.now(); }
     // Auch Wiederholungen frisch aus den Daten bauen: Eine Kopie vom letzten VideoFrame nimmt dessen Zeit mit, das bringt WebRTC aus dem Takt
