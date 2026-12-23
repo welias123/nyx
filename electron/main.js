@@ -215,13 +215,32 @@ function stopGpuCap() {
 }
 // ---- Stream-Protokoll: %APPDATA%\Nyx\stream-log.txt (bleibt auf diesem PC) ----
 let logChecks = 0, lastStream = 0;
-function appendStreamLog(s) {
-  lastStream = Date.now(); // kommt jede Sekunde, solange gestreamt, zugeschaut oder gespielt wird
+function appendStreamLog(s, stream = true) {
+  if (stream) lastStream = Date.now(); // kommt jede Sekunde, solange gestreamt, zugeschaut oder gespielt wird
   if (typeof s !== 'string' || !s || s.length > 50000) return;
   const f = path.join(app.getPath('userData'), 'stream-log.txt');
   if (++logChecks % 30 === 1) { try { if (fs.statSync(f).size > 3e6) fs.renameSync(f, f.replace(/\.txt$/, '-alt.txt')); } catch {} }
   fs.appendFile(f, s + '\n', () => {});
 }
+
+// ---- Im Anruf: das WLAN ruhig halten (native/NyxWlan.cs), damit der Ping nicht springt ----
+// Die App meldet sich jede Sekunde, solange sie mit jemandem verbunden ist. Bleibt das aus, ist der Anruf vorbei.
+let wlan = null, wlanEnd = null; // wlan: false = in diesem Anruf schon versucht
+function callAlive(note) {
+  if (note) appendStreamLog(`${new Date().toLocaleTimeString('de-DE')} ${note}`, false);
+  clearTimeout(wlanEnd); wlanEnd = setTimeout(stopWlan, 15_000);
+  if (wlan !== null) return;
+  wlan = false;
+  const exe = helperExe('NyxWlan.exe');
+  if (!fs.existsSync(exe)) return;
+  try {
+    const cp = spawn(exe, [String(process.pid)], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+    cp.on('error', () => {}); cp.stdin.on('error', () => {});
+    cp.stdout.on('data', d => { for (const l of String(d).split(/\r?\n/)) if (/^WLAN /.test(l)) appendStreamLog(`${new Date().toLocaleTimeString('de-DE')} ${l.slice(0, 40)}`, false); });
+    wlan = cp;
+  } catch {}
+}
+function stopWlan() { clearTimeout(wlanEnd); if (wlan) wlan.stdin.end(); wlan = null; } // es beendet sich dann selbst, Windows stellt das WLAN zurück
 
 function startGpuCap(o, wc) {
   stopGpuCap();
@@ -304,6 +323,7 @@ function setupIpc() {
   ipcMain.handle('play:games', () => games.list());
   ipcMain.on('gpucap:stop', () => stopGpuCap());
   ipcMain.on('streamlog:write', (e, s) => appendStreamLog(s));
+  ipcMain.on('call:alive', (e, note) => callAlive(typeof note === 'string' ? note.slice(0, 2000) : ''));
   ipcMain.handle('flags:get', () => ({ saved: readStartFlags(), active: startFlags }));
   ipcMain.handle('flags:set', (e, k, v) => {
     if (!['hwDecode'].includes(k)) return false;
@@ -508,5 +528,5 @@ function startMedia(wc) {
 }
 function stopMedia() { try { mediaProc?.kill(); } catch {} mediaProc = null; }
 
-app.on('will-quit', () => { globalShortcut.unregisterAll(); stopSysAudio(); stopGpuCap(); activity.stop(); stopMedia(); remote.stop('quit'); });
+app.on('will-quit', () => { globalShortcut.unregisterAll(); stopSysAudio(); stopGpuCap(); stopWlan(); activity.stop(); stopMedia(); remote.stop('quit'); });
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });

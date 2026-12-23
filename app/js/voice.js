@@ -8,6 +8,7 @@ import { settings, onSetting } from './settings-store.js';
 import { callState, getMic, level, micShouldBeOn, setEncoding, preferH264, boostSdp, openStreamPicker, fpsTxt, newBwGuard, guardScreenBitrate, guardNote, smoothReceiver, screenIsStill, streamLogRecv, streamLogSend, senderLimit, slimNote, inCall, hangupIfAny, toggleMute, toggleDeaf } from './call.js';
 import { can, profileOf, nameIn, ensureProfile, openVoiceChannel } from './servers.js';
 import { pickCodec, av1SendCheck, av1RecvCheck } from './codec.js';
+import { readPing, showPing } from './ping.js';
 import { remoteHello, remoteMsg, remoteGone, remoteCheck, decorateRemote, controlBtn, toggleControl, giveControl, endControl } from './remote.js';
 import { openPlay, playBtn, playOwner } from './play.js';
 import * as snd from './sounds.js';
@@ -695,10 +696,10 @@ function speakingLoop() {
   $('#voice-panel')?.classList.toggle('speaking', now.size > 0);
 }
 
+const pingList = () => [...V.peers.values()].filter(p => p.state === 'connected').map(p => ({ uid: p.uid, name: nameOf(p.uid), st: p.stats.ping, send: rcCtx(V, p).send }));
 async function statsLoop() {
   if (!V) return;
   const v = V;
-  const rtts = [];
   const fmt = (r, key, bytesKey, store) => {
     const prev = store[key];
     const kbps = prev ? ((r[bytesKey] - prev.b) * 8) / ((r.timestamp - prev.t) / 1000) / 1000 : 0;
@@ -710,7 +711,7 @@ async function statsLoop() {
     for (const p of v.peers.values()) {
       if (!p.pc || p.state !== 'connected') continue;
       const all = await p.pc.getStats();
-      all.forEach(r => { if (r.type === 'candidate-pair' && r.nominated && r.state === 'succeeded' && r.currentRoundTripTime != null) rtts.push(r.currentRoundTripTime * 1000); });
+      readPing(p.stats.ping ||= {}, all);
       if (v.watching === p.uid) {
         const rep = await p.tx[2].receiver.getStats();
         rep.forEach(r => {
@@ -747,11 +748,7 @@ async function statsLoop() {
       } else if (box) box.textContent = 'Noch niemand schaut zu';
     }
   } catch {}
-  const ping = $('#voice-panel .vp-ping');
-  if (ping) {
-    if (rtts.length) { const ms = Math.round(rtts.reduce((a, b) => a + b, 0) / rtts.length); ping.textContent = `${ms} ms`; ping.className = `vp-ping ${ms < 80 ? 'good' : ms < 180 ? 'mid' : 'bad'}`; }
-    else ping.textContent = '';
-  }
+  if (V === v) showPing($('#voice-panel .vp-ping'), pingList());
   const timer = $('#voice-panel .vp-time');
   if (timer) timer.textContent = fmtDuration(Date.now() - v.joinedAt);
 }

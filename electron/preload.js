@@ -23,6 +23,7 @@ contextBridge.exposeInMainWorld('nyx', {
   gpucap: { start: o => ipcRenderer.invoke('gpucap:start', o), stop: () => ipcRenderer.send('gpucap:stop') },
   startFlags: { get: () => ipcRenderer.invoke('flags:get'), set: (k, v) => ipcRenderer.invoke('flags:set', k, v), restart: () => ipcRenderer.send('app:restart') },
   streamlog: { write: s => ipcRenderer.send('streamlog:write', String(s)) },
+  callAlive: note => ipcRenderer.send('call:alive', String(note || '')),
   activity: { start: () => ipcRenderer.send('activity:start'), stop: () => ipcRenderer.send('activity:stop'), on: cb => listen('activity:changed', cb) },
   nowPlaying: { start: () => ipcRenderer.send('media:start'), stop: () => ipcRenderer.send('media:stop'), on: cb => listen('media:now', cb) },
   remote: {

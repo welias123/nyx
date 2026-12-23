@@ -45,6 +45,9 @@ jobs:
       - name: Musik-Erkennung bauen (NyxMedia.exe – „Hört gerade“ aus Windows)
         shell: pwsh
         run: '$fw = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319"; $wm = "$env:WINDIR\System32\WinMetadata"; & "$fw\csc.exe" -nologo -optimize+ -platform:x64 -target:exe -out:native\NyxMedia.exe "-r:$wm\Windows.Media.winmd" "-r:$wm\Windows.Foundation.winmd" "-r:$fw\System.Runtime.dll" native\NyxMedia.cs; if (!(Test-Path native\NyxMedia.exe)) { exit 1 }'
+      - name: WLAN-Helfer bauen (NyxWlan.exe – hält das WLAN im Anruf ruhig)
+        shell: pwsh
+        run: '& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" -nologo -optimize+ -platform:x64 -target:exe -out:native\NyxWlan.exe native\NyxWlan.cs; if (!(Test-Path native\NyxWlan.exe)) { exit 1 }'
       - name: Fernsteuerung bauen (NyxInput.exe – Maus/Tastatur, läuft nur nach Erlaubnis)
         shell: pwsh
         run: '& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" -nologo -optimize+ -platform:x64 -target:exe -out:native\NyxInput.exe native\NyxInput.cs native\NyxInput.Play.cs native\NyxGame.cs; if (!(Test-Path native\NyxInput.exe)) { exit 1 }'

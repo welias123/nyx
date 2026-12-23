@@ -2,7 +2,7 @@
 // - Nur unter Freunden, nur im Anruf und nur, solange du deinen ganzen Bildschirm teilst.
 // - Erlauben musst du es jedes Mal selbst. Das fragt der Hauptprozess in einem eigenen Fenster ab (electron/remote.js).
 // - Maus und Tastatur gehen direkt von PC zu PC (WebRTC-Datenkanal des Anrufs), nichts davon läuft über Firebase.
-// Nachrichten: { t: 'rc', a: 'hi' | 'h264' | 'req' | 'no' | 'on' | 'offer' | 'ok' | 'off' } und Eingaben { t: 'ri', k: … }
+// Nachrichten: { t: 'rc', a: 'hi' | 'h264' | 'ln' (Ping seiner Leitung) | 'req' | 'no' | 'on' | 'offer' | 'ok' | 'off' } und Eingaben { t: 'ri', k: … }
 //
 // call.js (1:1) und voice.js (Gruppen, Server-Lobbys) geben je Gegenüber ein „ctx“ mit:
 //   uid, alive(), send(obj), full(), share() = meine geteilte Quelle, tile() = Kachel mit dem Stream des anderen
@@ -14,6 +14,7 @@ import { el, esc, icon, toast, openModal } from './ui.js';
 import * as snd from './sounds.js';
 import { playMsg, playGone, playBusy } from './play.js';
 import { av1Viewer } from './codec.js';
+import { farLine } from './ping.js';
 
 let R = null;        // laufende Steuerung: { role: 'owner' | 'viewer', uid, ctx, live, src | tile, detach }
 let ask = null;      // offene Frage: { role: 'viewer' (ich habe gefragt) | 'owner' (ich werde gefragt), uid, ctx, … }
@@ -57,6 +58,7 @@ export function remoteMsg(ctx, m) {
   const asked = role => ask?.role === role && ask.uid === ctx.uid;
   if (m.a === 'hi') { capable.add(ctx.uid); if (m.p) canPlay.add(ctx.uid); av1Viewer(ctx.uid, m.v); }
   else if (m.a === 'h264') av1Viewer(ctx.uid, false); // sein PC kommt mit AV1 nicht hinterher
+  else if (m.a === 'ln') farLine(ctx.uid, m.ms, m.to);
   else if (m.a === 'req') onRequest(ctx);
   else if (m.a === 'offer') onOffer(ctx);
   else if (m.a === 'on') {

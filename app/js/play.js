@@ -18,6 +18,7 @@ import { remoteBusy, canPlay } from './remote.js';
 import { qualityOf, gpuScreenTrack, systemAudioTrack, setEncoding, preferH264, boostSdp, streamLogSend, streamLogRecv } from './call.js';
 import { pickCodec, av1SendCheck, av1RecvCheck, tune } from './codec.js';
 import { newPace, check, newLag } from './playrate.js';
+import { ownLine } from './ping.js';
 import * as snd from './sounds.js';
 
 let P = null;       // laufendes Spiel: { role: 'owner' | 'player', uid, ctx, game, live, pc, in, mv, … }
@@ -153,7 +154,7 @@ async function startStream(p) {
   const at = await systemAudioTrack({ game: true }).catch(() => null);
   if (gone(at)) return;
   p.at = at;
-  ownLine().then(ms => { p.own = ms; }, () => {});
+  ownLine().then(o => { p.own = o.best; }, () => {});
   const pc = connect(p);
   // Bild und Ton absichtlich in getrennten Streams: Sonst bremst WebRTC das Bild, bis der Ton so weit ist
   const tx = pc.addTransceiver(vt, { direction: 'sendrecv', streams: [new MediaStream([vt])] });
@@ -273,7 +274,7 @@ function onOffer(ctx, m) {
     const p = P = { role: 'player', uid: ctx.uid, ctx, game: g, live: true };
     p.view = openView(p); // sofort im Klick, sonst erlaubt der Browser weder Vollbild noch Maus-Fang
     ctx.send({ t: 'pg', a: 'ok' });
-    ownLine().then(ms => { p.own = ms; if (P === p) p.view.own(ms); }, () => {});
+    ownLine().then(o => { p.own = o.best; if (P === p) p.view.own(o.best); }, () => {});
     emit('play');
   } });
   const t = setTimeout(() => { late = true; close(); }, 30000);
@@ -483,16 +484,6 @@ function openView(p) {
 }
 
 // ---------- Bitrate, Ping, Protokoll ----------
-// Wie weit ist es von hier bis ins Internet (ms)? Schnellste von 5 Anfragen an den nächsten Google-Server. So sieht man, wessen Leitung bremst
-async function ownLine() {
-  let best = 0;
-  for (let i = 0; i < 6; i++) {
-    const t = performance.now();
-    await fetch('https://www.gstatic.com/generate_204', { mode: 'no-cors', cache: 'no-store' });
-    if (i) best = Math.min(best || Infinity, performance.now() - t); // die erste baut nur die Verbindung auf
-  }
-  return Math.round(best);
-}
 // Besitzer: so viel Bitrate, wie die Leitung schafft (playrate.js)
 function setRate(p, br) {
   if (P !== p) return;

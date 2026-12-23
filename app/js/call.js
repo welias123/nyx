@@ -10,6 +10,7 @@ import { desktop } from './desktop.js';
 import { inVoice, leaveVoice, renderVoiceRoomPanel } from './voice.js';
 import { pickCodec, av1SendCheck, av1RecvCheck, codecName, tune } from './codec.js';
 import { PLAY_KBPS } from './playrate.js';
+import { readPing, showPing, usedPair } from './ping.js';
 import { remoteHello, remoteMsg, remoteGone, remoteCheck, decorateRemote, controlBtn, toggleControl, giveControl, endControl } from './remote.js';
 import { openPlay, playBtn, playOwner } from './play.js';
 
@@ -402,7 +403,7 @@ export function streamLogRecv(st, tag, rep, pcRep, video, extra = '') {
   let i; rep.forEach(r => { if (r.type === 'inbound-rtp' && r.kind === 'video') i = r; });
   if (!i) return;
   watchRender(video, st);
-  let cp; pcRep?.forEach(r => { if (r.type === 'candidate-pair' && r.nominated && r.state === 'succeeded') cp = r; });
+  const cp = usedPair(pcRep);
   const lc = cp && pcRep.get(cp.localCandidateId), rc = cp && pcRep.get(cp.remoteCandidateId);
   if (!st.started) { st.started = true; logLine(`--- ${new Date().toLocaleString('de-DE')} · Zuschauen (${tag})`); }
   const p = st.prev; st.prev = i;
@@ -1198,6 +1199,7 @@ function tileFs(t) {
   callFullscreen(C.stageEl, t);
 }
 
+const pingList = () => [{ uid: C.peer, name: peerName(), st: C.stats.ping, send: rcCtx(C).send }];
 async function updateStats() {
   if (C?.alone) { renderStage(); renderVoicePanel(); return; } // Countdown beim Warten
   if (!C?.pc) return;
@@ -1205,7 +1207,8 @@ async function updateStats() {
   if (C.startedAt) tStage.textContent = fmtDuration(Date.now() - C.startedAt);
   try {
     const all = await C.pc.getStats();
-    all.forEach(r => { if (r.type === 'candidate-pair' && r.nominated && r.state === 'succeeded' && r.currentRoundTripTime != null) C.stats.rtt = Math.round(r.currentRoundTripTime * 1000); });
+    readPing(C.stats.ping ||= {}, all);
+    showPing($('#voice-panel .vp-ping'), pingList());
     const fmt = (r, prevKey, bytesKey) => {
       const prev = C.stats[prevKey];
       const kbps = prev ? ((r[bytesKey] - prev.b) * 8) / ((r.timestamp - prev.t) / 1000) / 1000 : 0;
@@ -1247,8 +1250,6 @@ async function updateStats() {
       streamLogSend(C.sendLog ||= {}, '1:1', rep, trk);
       av1SendCheck(C.sendLog, rep);
     } else { C.sendLog = null; C.slimSt = null; C.screenSlim = null; }
-    const ping = $('#voice-panel .vp-ping');
-    if (ping && C.stats.rtt != null) { ping.textContent = `${C.stats.rtt} ms`; ping.className = `vp-ping ${C.stats.rtt < 80 ? 'good' : C.stats.rtt < 180 ? 'mid' : 'bad'}`; }
   } catch {}
 }
 
