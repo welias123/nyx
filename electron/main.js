@@ -63,7 +63,9 @@ if (!startFlags.hwDecode) app.commandLine.appendSwitch('disable-accelerated-vide
 // Paketverlust die Bandbreite viel zu tief schätzt (gemessen fiel das Ziel sonst auf 0,1–0,8 Mbit/s -> pixelig, kaum Bilder).
 // Getestet auf einer nachgebauten 8-Mbit/s-Leitung: ohne 2,2–2,7 Mbit/s Tiefstwert, mit Untergrenze nie unter 3,5.
 // ForceSendPlayoutDelay: „Play Game by Stream“ zeigt jedes Bild sofort. Normale Streams handeln das nie aus (boostSdp in call.js).
-app.commandLine.appendSwitch('force-fieldtrials', 'WebRTC-Video-MinVideoBitrate/Enabled,vp8_br:3500kbps,vp9_br:3500kbps,h264_br:3500kbps,av1_br:1500kbps/WebRTC-ForceSendPlayoutDelay/min_ms:0,max_ms:500/WebRTC-FlexFEC-03-Advertised/Enabled/WebRTC-FlexFEC-03/Enabled/');
+// max_ms muss 0 sein: Steht dort mehr, schaltet Chromium beim Zuschauer eine Warteschlange ein, die fest mit 60 Bildern pro Sekunde rechnet
+// (LowLatencyVideoRendererAlgorithm). Bei 120 FPS lagen darin bis zu 7 Bilder: 40 ms und mehr extra, Sprünge, und nie mehr als 60 FPS zu sehen.
+app.commandLine.appendSwitch('force-fieldtrials', 'WebRTC-Video-MinVideoBitrate/Enabled,vp8_br:3500kbps,vp9_br:3500kbps,h264_br:3500kbps,av1_br:1500kbps/WebRTC-ForceSendPlayoutDelay/min_ms:0,max_ms:0/WebRTC-FlexFEC-03-Advertised/Enabled/WebRTC-FlexFEC-03/Enabled/');
 
 // AV1 von der Grafikkarte kodieren lassen (in Chromium noch aus). Viel besseres Bild bei gleicher Leitung; benutzt wird es nur, wenn es hier wirklich geht (codec.js).
 app.commandLine.appendSwitch('enable-features', 'WebRtcAV1HWEncode');
