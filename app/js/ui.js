@@ -1,4 +1,5 @@
 import { state } from './state.js';
+import { MAX_VOL } from './loud.js';
 
 export const $ = (s, r = document) => r.querySelector(s);
 export const $$ = (s, r = document) => [...r.querySelectorAll(s)];
@@ -278,7 +279,7 @@ export async function copyText(text) {
 }
 
 // ---------- Lautstärke pro Person (wird pro Freund gespeichert, gilt in Anrufen und Sprachkanälen) ----------
-export const userVolPct = uid => Math.max(0, Math.min(100, Number(localStorage.getItem(`nyx.uvol.${uid}`) ?? 100)));
+export const userVolPct = uid => Math.max(0, Math.min(MAX_VOL, Number(localStorage.getItem(`nyx.uvol.${uid}`) ?? 100)));
 export function setUserVolPct(uid, pct) { localStorage.setItem(`nyx.uvol.${uid}`, String(pct)); }
 
 // Rechtsklick-Menü mit Regler. evt = das contextmenu-Event (Menü erscheint an der Maus)
@@ -288,12 +289,12 @@ export function volumeMenu(evt, { uid, name, onChange }) {
   const v = userVolPct(uid);
   const { el: p } = popover(at, `<div class="uvol-pop">
       <div class="uvol-head">${icon('volume')}<b>Lautstärke von ${esc(name)}</b></div>
-      <div class="uvol-row"><input type="range" min="0" max="100" step="1" value="${v}"><span class="uvol-val">${v}%</span></div>
-      <button class="btn ghost sm" type="button" data-uvol-reset>Zurücksetzen</button>
+      <div class="uvol-row"><input type="range" min="0" max="${MAX_VOL}" step="5" value="${v}" list="uvol-marks"><datalist id="uvol-marks"><option value="100"></option></datalist><span class="uvol-val">${v}%</span></div>
+      <button class="btn ghost sm" type="button" data-uvol-reset>Zurück auf 100%</button>
     </div>`, { side: 'bottom', cls: 'uvol' });
   const range = p.querySelector('input'), val = p.querySelector('.uvol-val');
-  const apply = pct => { setUserVolPct(uid, pct); range.value = pct; val.textContent = `${pct}%`; range.style.setProperty('--p', `${pct}%`); onChange?.(pct); };
-  range.style.setProperty('--p', `${v}%`);
+  const apply = pct => { setUserVolPct(uid, pct); range.value = pct; val.textContent = `${pct}%`; val.classList.toggle('loud', pct > 100); onChange?.(pct); };
+  val.classList.toggle('loud', v > 100);
   range.addEventListener('input', () => apply(Number(range.value)));
   p.querySelector('[data-uvol-reset]').addEventListener('click', () => apply(100));
 }

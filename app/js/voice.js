@@ -9,10 +9,11 @@ import { callState, getMic, level, micShouldBeOn, setEncoding, preferH264, boost
 import { can, profileOf, nameIn, ensureProfile, openVoiceChannel } from './servers.js';
 import { pickCodec, av1SendCheck, av1RecvCheck } from './codec.js';
 import { readPing, showPing } from './ping.js';
+import { playSound, stopSound, MAX_VOL } from './loud.js';
 import { remoteHello, remoteMsg, remoteGone, remoteCheck, decorateRemote, controlBtn, toggleControl, giveControl, endControl } from './remote.js';
 import { openPlay, playBtn, playOwner } from './play.js';
 import * as snd from './sounds.js';
-import { $, el, esc, icon, toast, avatarHTML, fmtDuration, volumeMenu, callFullscreen, toggleSideChat } from './ui.js';
+import { $, el, esc, icon, toast, avatarHTML, fmtDuration, userVolPct, setUserVolPct, volumeMenu, callFullscreen, toggleSideChat } from './ui.js';
 
 const me = () => state.user?.uid;
 const KINDS = ['audio', 'cam', 'screen', 'screenAudio'];
@@ -25,7 +26,7 @@ export const inVoice = () => !!V;
 const micOn = () => !!V && micShouldBeOn() && V.canSpeak;
 const nameOf = uid => (V ? nameIn(V.sid, uid) : profileOf(uid)?.displayName) || V?.parts.get(uid)?.name || '…';
 const roomName = () => (V?.group ? V.group.title() : state.channels.get(V?.sid)?.get(V?.cid)?.name) || 'Sprachkanal';
-const userVol = uid => Number(localStorage.getItem(`nyx.uvol.${uid}`) ?? 100) / 100;
+const userVol = uid => userVolPct(uid) / 100;
 
 // ================= Wer ist in welchem Sprachkanal (für die Kanalliste) =================
 // Bewegt sich nichts auf dem Bildschirm, schickt Windows kaum neue Bilder – dann nicht "1 FPS" anzeigen, sondern ehrlich "Standbild"
@@ -211,7 +212,7 @@ function closePeer(v, p) {
   clearTimeout(p.failT);
   remoteGone(p.uid);
   try { p.pc?.close(); } catch {}
-  p.audioEl.remove(); p.screenAudioEl.remove();
+  stopSound(p.audioEl); p.audioEl.remove(); p.screenAudioEl.remove();
   v.peers.delete(p.uid);
   remove(ref(rtdb, `rtc/${p.uid}/${me()}`)).catch(() => {});
   remove(ref(rtdb, `rtc/${me()}/${p.uid}`)).catch(() => {});
@@ -384,9 +385,7 @@ function applyOutput() {
   const vol = settings.outputVolume / 100;
   for (const p of V.peers.values()) {
     for (const [a, k] of [[p.audioEl, 'user'], [p.screenAudioEl, 'stream']]) {
-      a.muted = callState.deaf || (k === 'stream' && V.watching !== p.uid);
-      a.volume = Math.min(1, vol * (k === 'user' ? userVol(p.uid) : (V.streamVol ?? 1)));
-      if (a.setSinkId) a.setSinkId(settings.outputDevice === 'default' ? '' : settings.outputDevice).catch(() => {});
+      playSound(a, vol * (k === 'user' ? userVol(p.uid) : (V.streamVol ?? 1)), callState.deaf || (k === 'stream' && V.watching !== p.uid), settings.outputDevice);
     }
   }
 }
@@ -539,7 +538,7 @@ function buildStage() {
   V.stageEl.addEventListener('dblclick', e => { const t = e.target.closest('.screen-tile'); if (t) callFullscreen(V.stageEl, t); });
   V.stageEl.addEventListener('input', e => {
     const u = e.target.dataset.uvol;
-    if (u) { localStorage.setItem(`nyx.uvol.${u}`, e.target.value); applyOutput(); }
+    if (u) { setUserVolPct(u, Number(e.target.value)); applyOutput(); }
     if (e.target.dataset.svol !== undefined && V) { V.streamVol = e.target.value / 100; applyOutput(); }
   });
 }
@@ -596,7 +595,7 @@ function renderStage() {
       <video autoplay playsinline muted ${isMe ? 'class="mirror"' : ''}></video>
       <div class="tile-av" data-prof="${uid}"></div>
       <div class="tile-name"><span></span><i class="mic-off">${icon('micOff')}</i><i class="deaf-ic">${icon('headphonesOff')}</i></div>
-      ${isMe ? '' : `<div class="tile-tools"><label class="vol" title="Lautstärke von ${esc(p.displayName)}">${icon('volume')}<input type="range" min="0" max="100" value="${Math.round(userVol(uid) * 100)}" data-uvol="${uid}"></label></div>`}
+      ${isMe ? '' : `<div class="tile-tools"><label class="vol" title="Lautstärke von ${esc(p.displayName)}">${icon('volume')}<input type="range" min="0" max="${MAX_VOL}" step="5" value="${Math.round(userVol(uid) * 100)}" data-uvol="${uid}"></label></div>`}
     </div>`, grid);
     const av = t.querySelector('.tile-av');
     const avKey = `${p.avatarUrl || ''}|${p.displayName || ''}`;

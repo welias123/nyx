@@ -843,6 +843,7 @@ img, video { -webkit-user-drag: none; }
 .uvol-row { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
 .uvol-row input { flex: 1; accent-color: var(--accent); }
 .uvol-val { width: 42px; text-align: right; font-variant-numeric: tabular-nums; font-weight: 700; font-size: 13px; }
+.uvol-val.loud { color: #fbbf24; }
 .uvol-pop .btn { width: 100%; height: 32px; }
 
 /* Bildschirm anklicken: groß nach vorne, die anderen klein darunter (wie bei Discord) */

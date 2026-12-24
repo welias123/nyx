@@ -61,7 +61,14 @@ contextBridge.exposeInMainWorld('nyx', {
     install: () => ipcRenderer.send('update:install'),
     onStatus: cb => listen('update:status', cb),
   },
-  files: { // große Dateien direkt von diesem PC verschicken
+  files: { // große Dateien: direkt von diesem PC verschicken und direkt auf die Festplatte laden
+    begin: (key, name, size) => ipcRenderer.invoke('files:begin', key, name, size),
+    write: (key, data) => ipcRenderer.invoke('files:write', key, data),
+    finish: key => ipcRenderer.invoke('files:finish', key),
+    stop: key => ipcRenderer.invoke('files:stop', key),
+    parts: () => ipcRenderer.invoke('files:parts'),
+    show: key => ipcRenderer.invoke('files:show', key),
+    awake: on => ipcRenderer.send('files:awake', !!on),
     share: (key, file) => { let p = ''; try { p = webUtils.getPathForFile(file); } catch {} return p ? ipcRenderer.invoke('files:share', key, p) : Promise.resolve(false); },
     size: key => ipcRenderer.invoke('files:size', key),
     unshare: key => ipcRenderer.send('files:unshare', key),

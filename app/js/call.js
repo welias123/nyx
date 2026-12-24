@@ -11,6 +11,7 @@ import { inVoice, leaveVoice, renderVoiceRoomPanel } from './voice.js';
 import { pickCodec, av1SendCheck, av1RecvCheck, codecName, tune } from './codec.js';
 import { PLAY_KBPS } from './playrate.js';
 import { readPing, showPing, usedPair } from './ping.js';
+import { playSound, stopSound, MAX_VOL } from './loud.js';
 import { remoteHello, remoteMsg, remoteGone, remoteCheck, decorateRemote, controlBtn, toggleControl, giveControl, endControl } from './remote.js';
 import { openPlay, playBtn, playOwner } from './play.js';
 
@@ -99,9 +100,7 @@ function applyOutput() {
   if (!C) return;
   const vol = settings.outputVolume / 100;
   for (const [a, k] of [[C.audioEl, 'peerVol'], [C.screenAudioEl, 'streamVol']]) {
-    a.muted = callState.deaf || (a === C.screenAudioEl && !!C.streamHidden);
-    a.volume = Math.min(1, vol * (C[k] ?? 1));
-    if (a.setSinkId) a.setSinkId(settings.outputDevice === 'default' ? '' : settings.outputDevice).catch(() => {});
+    playSound(a, vol * (C[k] ?? 1), callState.deaf || (a === C.screenAudioEl && !!C.streamHidden), settings.outputDevice);
   }
 }
 
@@ -785,7 +784,7 @@ function finish(reason) {
   c.mic?.ctx.close().catch(() => {});
   c.cam?.getTracks().forEach(t => t.stop());
   c.screen?.getTracks().forEach(t => t.stop());
-  c.audioEl.remove(); c.screenAudioEl.remove();
+  stopSound(c.audioEl); c.audioEl.remove(); c.screenAudioEl.remove();
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
   c.stageEl?.remove();
   if (c.startedAt && !['rejoined', 'moved'].includes(reason)) snd.leave();
@@ -1107,7 +1106,7 @@ function buildStage() {
         <button class="watch-btn" data-c="watch-stream" hidden>${icon('live')} Stream ansehen</button>
         <div class="tile-av">${avatarHTML(peer, 84)}</div>
         <div class="tile-name"><span>${esc(peer.displayName)}</span><i class="mic-off">${icon('micOff')}</i></div>
-        <div class="tile-tools"><label class="vol" title="Lautstärke">${icon('volume')}<input type="range" min="0" max="100" value="${Math.round(C.peerVol * 100)}" data-c="pvol"></label></div>
+        <div class="tile-tools"><label class="vol" title="Lautstärke">${icon('volume')}<input type="range" min="0" max="${MAX_VOL}" step="5" value="${Math.round(C.peerVol * 100)}" data-c="pvol"></label></div>
       </div>
       <div class="tile user-tile" data-tile="me">
         <video autoplay playsinline muted class="mirror"></video>

@@ -3,8 +3,9 @@
 // Ohne eigenen Server und ohne neue Firebase-Regeln:
 //  • bis 8 MB → in Firestore, in Stücken unter 1 MB. Die Stücke liegen neben den Nachrichten, haben aber kein "createdAt".
 //    Dadurch tauchen sie in keiner Nachrichten-Abfrage auf, auch nicht in älteren Nyx-Versionen.
-//  • größer   → direkt von PC zu PC (WebRTC). In der Nachricht steht nur, wie die Datei heißt und wer sie hat.
-// Was einmal geladen ist, bleibt auf diesem PC (IndexedDB) und wird nicht nochmal übertragen.
+//  • größer   → direkt von PC zu PC (WebRTC), ohne Obergrenze. In der Nachricht steht nur, wie die Datei heißt und wer sie hat.
+// Was einmal geladen ist, bleibt auf diesem PC (IndexedDB) und wird nicht nochmal übertragen. Ab 600 MB schreibt Nyx die Datei
+// gleich dorthin auf die Festplatte, wo der Nutzer sie haben will (electron/files.js). Bricht es ab, geht es dort weiter.
 import {
   app, auth, db, rtdb, emulator, doc, getDoc, setDoc, updateDoc, deleteDoc, collection, arrayUnion, arrayRemove, getCountFromServer,
   ref, onValue, set, remove, onDisconnect,
@@ -17,7 +18,6 @@ import { el, esc, icon, toast, presenceOf } from './ui.js';
 
 const MB = 1e6;
 const CLOUD_MAX = 8 * MB;          // bis hierhin liegt die Datei in Firestore, darüber geht sie direkt
-const DIRECT_MAX = 2000 * MB;
 const MAX_FILES = 10;
 const PART = 960_000;              // ein Firestore-Dokument darf höchstens 1 MiB haben
 const PART_SLOW = 100_000;         // kleine Häppchen, solange ein Stream läuft
@@ -33,7 +33,7 @@ const IMG = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif', 'imag
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const newKey = () => Array.from(crypto.getRandomValues(new Uint8Array(24)), b => 'abcdefghijklmnopqrstuvwxyz0123456789'[b % 36]).join('');
 const de = (n, d = 1) => n.toLocaleString('de-DE', { maximumFractionDigits: d });
-export const fmtSize = n => (n >= 1e9 ? `${de(n / 1e9)} GB` : n >= 1e6 ? `${de(n / 1e6)} MB` : n >= 1000 ? `${de(n / 1000, 0)} KB` : `${n} Bytes`);
+export const fmtSize = n => (n >= 1e12 ? `${de(n / 1e12, 2)} TB` : n >= 1e9 ? `${de(n / 1e9)} GB` : n >= 1e6 ? `${de(n / 1e6)} MB` : n >= 1000 ? `${de(n / 1000, 0)} KB` : `${n} Bytes`);
 const fmtDur = s => { s = Math.round(s); const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60; return `${h ? `${h}:${String(m).padStart(2, '0')}` : m}:${String(s % 60).padStart(2, '0')}`; };
 // Namen ohne Zeichen, die Windows nicht mag oder die eine andere Dateiendung vortäuschen
 const safeName = n => (String(n || '').replace(/[\\/:*?"<>|\u0000-\u001f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '_').replace(/^[.\s]+|[.\s]+$/g, '').slice(-120) || 'Datei');
@@ -114,7 +114,7 @@ async function prepVideo(file, name) {
 async function prepare(file) {
   const name = safeName(file.name);
   try {
-    if (file.type.startsWith('image/')) return await prepImage(file, name);
+    if (file.type.startsWith('image/') && file.size < 200 * MB) return await prepImage(file, name); // größer passt nicht in den Speicher
     if (file.type.startsWith('video/') || /\.(mkv|mov|m4v)$/i.test(name)) return await prepVideo(file, name);
     if (file.type.startsWith('audio/')) return { kind: 'aud', name, blob: file };
   } catch (e) { console.warn('Keine Vorschau für', file.type, e?.message); }
@@ -313,7 +313,7 @@ async function sendAll(job, items, { at, cap, reply, send }) {
       else {
         direct = true;
         const onDisk = p.blob === it.file && await desktop?.files?.share(f.k, it.file);
-        if (!onDisk && !await cachePut(f.k, blob)) throw err(`„${f.name}“ ist zu groß.`);
+        if (!onDisk && !await cachePut(f.k, blob)) throw err(`„${f.name}“ liegt nicht als Datei auf deinem PC. Speichere sie erst ab, dann klappt es.`);
       }
       if (p.poster) { cachePut(`${f.k}_p`, p.poster); url(`${f.k}_p`, p.poster); }
       if (job.ac.signal.aborted) throw stopped();
@@ -360,7 +360,6 @@ export function attachFiles(form, { at, send, gate = () => true, tidy = t => t }
     for (const file of list) {
       if (items.length >= MAX_FILES) { toast(`Höchstens ${MAX_FILES} Dateien auf einmal.`, 'warn'); break; }
       if (!file.size) { toast(`„${file.name}“ ist leer oder ein Ordner. Ordner bitte als ZIP schicken.`, 'warn', 5000); continue; }
-      if (file.size > DIRECT_MAX) { toast(`„${file.name}“ ist zu groß. Höchstens 2 GB pro Datei.`, 'warn', 5000); continue; }
       const it = { k: newKey(), file, p: null };
       it.ready = prepare(file).then(p => { it.p = p; show(); });
       items.push(it);
@@ -446,10 +445,15 @@ const known = new Map();    // Schlüssel → { f, from, name } (aus den angezei
 const urls = new Map();     // Schlüssel → Adresse der geladenen Datei
 const loads = new Map();    // Schlüssel → laufender Download
 const failed = new Map();   // Schlüssel → was schiefging
+const halves = new Map();   // Schlüssel → schon auf der Festplatte (Bytes), der Rest fehlt noch
+const big = f => !f.n && f.size > CACHE_ONE && !!desktop?.files; // geht gleich auf die Festplatte statt in den Speicher
+const local = k => !!urls.get(k)?.startsWith('/__shared/');      // liegt als Datei auf diesem PC
+const percent = (f, got) => (f.size > 5e9 ? de(Math.min(99.9, Math.floor(got / f.size * 1000) / 10)) : Math.min(99, Math.floor(got / f.size * 100)));
+const fmtLeft = s => (s > 5400 ? `${Math.floor(s / 3600)} h ${Math.floor(s / 60) % 60} min` : s > 90 ? `${Math.round(s / 60)} min` : `${Math.round(s)} s`);
 
 // Angaben aus der Nachricht stammen vom Absender → nur übernehmen, was wirklich passt
 function clean(f) {
-  if (!f || !KEY.test(f.k) || !PLACE.test(f.at) || !(f.size > 0)) return null;
+  if (!f || !KEY.test(f.k) || !PLACE.test(f.at) || !Number.isSafeInteger(f.size) || f.size < 1) return null;
   const n = (v, max) => Math.max(0, Math.min(max, Math.round(Number(v)) || 0));
   return {
     k: f.k, at: f.at, kind: ['img', 'vid', 'aud'].includes(f.kind) ? f.kind : 'file', name: safeName(f.name), type: String(f.type || ''),
@@ -478,16 +482,20 @@ function url(k, blob) {
 function info(e) {
   const { f, from, name } = e, j = loads.get(f.k);
   if (j?.show) {
+    if (j.ask) return 'Wo soll die Datei hin?';
+    if (j.away) return `${percent(f, j.got)} % · wartet auf ${name}, geht dann von selbst weiter`;
     if (j.wait) return `Verbinde mit ${name}…`;
     const left = j.speed > 0 ? (f.size - j.got) / j.speed : 0;
-    return `${Math.min(99, Math.floor(j.got / f.size * 100))} %${j.speed ? ` · ${de(j.speed / 1e6)} MB/s` : ''}${left > 5 ? ` · noch ${left > 90 ? `${Math.round(left / 60)} min` : `${Math.round(left)} s`}` : ''}${j.slow ? ' · langsam wegen Stream' : ''}`;
+    return `${percent(f, j.got)} %${j.speed ? ` · ${de(j.speed / 1e6)} MB/s` : ''}${left > 5 ? ` · noch ${fmtLeft(left)}` : ''}${j.slow ? ' · langsam wegen Stream' : ''}`;
   }
+  if (halves.get(f.k) > 0) return `${percent(f, halves.get(f.k))} % von ${fmtSize(f.size)} geladen – klicken zum Weitermachen`;
   if (failed.has(f.k)) return 'Nicht geladen – nochmal klicken';
   return `${f.dur ? `${fmtDur(f.dur)} · ` : ''}${fmtSize(f.size)}${!f.n && from !== myUid() && !urls.has(f.k) ? ` · direkt von ${name}` : ''}`;
 }
 const partOf = k => { const j = loads.get(k), f = known.get(k)?.f; return j?.show && f ? Math.min(1, j.got / f.size).toFixed(3) : 0; };
 const cls = k => `${loads.get(k)?.show ? 'busy' : ''} ${failed.has(k) ? 'bad' : ''}`;
-const saveBtn = k => { const b = loads.get(k)?.show; return `title="${b ? 'Abbrechen' : 'Speichern'}">${icon(b ? 'x' : 'download')}`; };
+const saveLook = k => (loads.get(k)?.show ? ['x', known.has(k) && big(known.get(k).f) ? 'Anhalten' : 'Abbrechen'] : local(k) ? ['folder', 'Im Ordner zeigen'] : ['download', halves.has(k) ? 'Weiterladen' : 'Speichern']);
+const saveBtn = k => { const [i, t] = saveLook(k); return `title="${t}">${icon(i)}`; };
 const midIcon = e => icon(loads.get(e.f.k)?.show ? 'x' : e.f.n || e.from === myUid() || urls.has(e.f.k) ? 'play' : 'download');
 
 function tileHTML(e, grid) {
@@ -517,7 +525,7 @@ function paint(k) {
     const pic = b.querySelector('.att-pic'), mid = b.querySelector('.att-mid'), save = b.querySelector('[data-att-save]');
     if (pic && u && pic.getAttribute('src') !== u) { pic.src = u; b.classList.add('has'); }
     // nur beim Wechsel neu zeichnen, sonst träfe ein Klick mitten im Neuzeichnen ins Leere
-    if (b.classList.contains('busy') !== busy || !busy) { if (mid) mid.innerHTML = midIcon(e); if (save) { save.innerHTML = icon(busy ? 'x' : 'download'); save.title = busy ? 'Abbrechen' : 'Speichern'; } }
+    if (b.classList.contains('busy') !== busy || !busy) { if (mid) mid.innerHTML = midIcon(e); if (save) { const [i, t] = saveLook(k); save.innerHTML = icon(i); save.title = t; } }
     b.classList.toggle('busy', busy);
     b.classList.toggle('bad', failed.has(k));
     b.style.setProperty('--p', partOf(k));
@@ -544,6 +552,7 @@ function load(k, wanted) {
     if (!b && f.n && (from === myUid() || await cloudFree())) { try { b = await fromCloud(f, j); } catch (e) { if (!e.gone || !j.show || from === myUid()) throw e; j.got = 0; } }
     if (!b && from === myUid()) throw err('Die Datei liegt nicht mehr dort, wo sie beim Senden war.');
     if (!b && !j.show) throw err('Zum Laden anklicken');
+    if (!b && big(f)) { await toDisk(f, from, name, j); return null; }
     if (!b) b = await fromPC(f, from, name, j);
     b = new Blob([b], { type: playType(f) });
     cachePut(k, b);
@@ -554,15 +563,23 @@ function load(k, wanted) {
 }
 async function ready(k, wanted) {
   if (urls.has(k)) return urls.get(k);
-  const e = known.get(k);
   try {
-    // Eigene große Datei: läuft direkt von der Festplatte
-    if (e.from === myUid() && !e.f.n && await desktop?.files?.size(k)) { urls.set(k, `/__shared/${k}`); return urls.get(k); }
-    return url(k, await load(k, wanted));
+    if (await fromDisk(k)) return urls.get(k);
+    const b = await load(k, wanted);
+    if (b) return url(k, b);
+    return await fromDisk(k) ? urls.get(k) : null;
   } catch (x) {
     if (!x.stopped) { failed.set(k, x.message); if (wanted) toast(x.message, 'warn', 6000); }
     return null;
   } finally { paint(k); }
+}
+
+// Eigene große Dateien und alles, was schon als Datei gespeichert ist: läuft direkt von der Festplatte
+async function fromDisk(k) {
+  const { f, from } = known.get(k);
+  if (f.n || !(from === myUid() || big(f)) || !await desktop?.files?.size(k)) return false;
+  urls.set(k, `/__shared/${k}`);
+  return true;
 }
 
 // Bilder laden von selbst, sobald man sie sieht (höchstens 4 gleichzeitig). Videos und Dateien erst auf Klick
@@ -591,6 +608,11 @@ function hydrate(list) {
     const e = known.get(b.dataset.att);
     if (e && (e.f.kind === 'img' ? e.f.n || e.from === myUid() : e.f.pv)) eyes.observe(b);
   });
+  // Große Dateien, die schon hier liegen, zeigen gleich den Ordner-Knopf
+  list.querySelectorAll('.att-card').forEach(b => {
+    const k = b.dataset.att, f = known.get(k)?.f;
+    if (f && !f.n && !urls.has(k)) fromDisk(k).then(yes => yes && paint(k)).catch(() => {});
+  });
 }
 
 async function open(k) {
@@ -599,15 +621,21 @@ async function open(k) {
   if (loads.get(k)?.show) { loads.get(k).ac.abort(); return; } // nochmal klicken = abbrechen
   const t = Date.now(), u = await ready(k, true);
   if (!u) return;
-  if (Date.now() - t < 15_000 && boxes(k).length) view(k);
+  if (Date.now() - t < 15_000 && boxes(k).length && !(big(e.f) && Date.now() - t > 3000)) view(k);
   else toast(`„${e.f.name}“ ist geladen.`, 'success', 5000); // hat gedauert → nicht einfach ins Bild springen
 }
 async function save(k) {
   const e = known.get(k);
   if (!e) return;
   if (loads.get(k)?.show) { loads.get(k).ac.abort(); return; }
-  const u = await ready(k, true);
+  const t = Date.now(), u = await ready(k, true);
   if (!u) return;
+  if (local(k)) { // liegt schon als Datei da → nicht nochmal kopieren, sondern zeigen
+    if (Date.now() - t > 3000) return toast(`„${e.f.name}“ ist gespeichert.`, 'success', 6000);
+    if (await desktop.files.show(k)) return;
+    urls.delete(k); paint(k); // inzwischen verschoben oder gelöscht
+    return e.from === myUid() ? toast('Die Datei liegt nicht mehr dort, wo sie beim Senden war.', 'warn', 6000) : save(k);
+  }
   const a = el('<a hidden></a>');
   a.href = u; a.download = e.f.name;
   document.body.append(a); a.click(); a.remove();
@@ -677,28 +705,87 @@ const gathered = pc => (pc.iceGatheringState === 'complete' ? null : Promise.rac
 const isOpen = dc => (dc.readyState === 'open' ? null : new Promise((ok, no) => { dc.addEventListener('open', () => ok(), { once: true }); dc.addEventListener('close', () => no(err('Verbindung getrennt')), { once: true }); }));
 
 async function fromPC(f, owner, name, j) {
-  if (f.size > DIRECT_MAX) throw err('Die Datei ist zu groß.');
-  const have = partial.get(f.k) || { got: 0, blobs: [], buf: [], n: 0 };
-  partial.set(f.k, have);
+  let have = partial.get(f.k);
+  if (!have) partial.set(f.k, have = {
+    got: 0, blobs: [], buf: [], n: 0,
+    put(b) { have.buf.push(b); have.n += b.byteLength; if (have.n > 8 * MB) { have.blobs.push(new Blob(have.buf)); have.buf = []; have.n = 0; } }, // nicht alles im Arbeitsspeicher halten
+  });
+  await pullAll(f, owner, name, j, have);
+  partial.delete(f.k);
+  return new Blob([...have.blobs, ...have.buf]);
+}
+
+// Große Datei: gleich auf die Festplatte, dann ist egal, wie groß sie ist
+let saving = 0;
+const stayAwake = () => desktop?.files?.awake(serving + saving > 0);
+async function toDisk(f, owner, name, j) {
+  j.ask = true; paint(f.k);
+  const r = await desktop.files.begin(f.k, f.name, f.size); // Windows fragt beim ersten Mal, wohin
+  j.ask = false;
+  if (r.no) throw stopped();
+  if (r.free != null) throw err(`Dort ist zu wenig Platz: Die Datei hat ${fmtSize(f.size)}, frei sind ${fmtSize(r.free)}. Nimm ein anderes Laufwerk oder mach Platz.`);
+  if (r.e) throw err(r.e);
+  const have = {
+    got: r.got, disk: true, buf: [], n: 0, open: 0, q: Promise.resolve(), dead: null, fail: () => {}, flow: () => {},
+    put(b) {
+      have.buf.push(b); have.n += b.byteLength;
+      if (have.n < 2 * MB && have.got < f.size) return;
+      const part = new Uint8Array(have.n);
+      let at = 0;
+      for (const x of have.buf) { part.set(new Uint8Array(x), at); at += x.byteLength; }
+      have.buf = []; have.n = 0; have.open += at;
+      have.q = have.q.then(async () => {
+        if (have.dead) return;
+        const w = await desktop.files.write(f.k, part).catch(e => ({ e: e.message }));
+        have.open -= at;
+        if (w.e) { have.dead = err(w.e, { final: true }); have.fail(have.dead); } else { halves.set(f.k, w.got); have.flow(); }
+      });
+    },
+  };
+  halves.set(f.k, have.got);
+  saving++; stayAwake();
+  try {
+    if (j.ac.signal.aborted) throw stopped();
+    await pullAll(f, owner, name, j, have);
+    await have.q;
+    if (have.dead) throw have.dead;
+    const end = await desktop.files.finish(f.k);
+    if (end.e) throw err(end.e);
+    halves.delete(f.k);
+  } catch (e) {
+    await have.q; await desktop.files.stop(f.k); // was auf der Festplatte liegt, bleibt fürs Weitermachen
+    throw e;
+  } finally { saving--; stayAwake(); }
+}
+
+async function pullAll(f, owner, name, j, have) {
+  const start = have.got;
   for (let round = 1; have.got < f.size; round++) {
     const before = have.got;
     j.got = have.got; j.wait = true; paint(f.k);
     try { await pull(f, owner, name, j, have); }
     catch (e) {
-      if (e.stopped || e.final || j.ac.signal.aborted) throw e.final ? e : stopped();
+      if (j.ac.signal.aborted && !e.final) throw stopped();
       if (have.got > before) round = 0; // es ging voran → weiter probieren
+      // Große Dateien dauern Stunden: Ist der andere weg, wartet Nyx auf ihn
+      if (have.disk && !have.dead && !e.stopped && (e.later || (round >= 2 && have.got > start))) { await untilBack(owner, j, f.k); round = 0; continue; }
+      if (e.stopped || e.final) throw e;
       if (round >= 2) throw e;
       await sleep(1200);
     }
   }
-  partial.delete(f.k);
-  return new Blob([...have.blobs, ...have.buf]);
+}
+async function untilBack(owner, j, k) {
+  j.away = true; paint(k);
+  // Wer unsichtbar ist, sieht offline aus. Darum fragt Nyx jede Minute auch so mal nach
+  try { for (let s = 0; s < 60 && !(s >= 10 && presenceOf(owner) !== 'offline'); s += 2) { await sleep(2000); if (j.ac.signal.aborted) throw stopped(); } }
+  finally { j.away = false; }
 }
 async function pull(f, owner, name, j, have) {
   const id = newKey(), ask = sig(owner, myUid(), id), reply = sig(myUid(), owner, id);
   const pc = new RTCPeerConnection({ iceServers }), dc = pc.createDataChannel('file');
   dc.binaryType = 'arraybuffer';
-  let off = null, beat = 0, fail;
+  let off = null, beat = 0, held = false, fail;
   const broken = new Promise((_, no) => { fail = no; });
   broken.catch(() => {});
   const onStop = () => fail(stopped());
@@ -711,17 +798,24 @@ async function pull(f, owner, name, j, have) {
       off = onValue(reply, s => {
         const v = s.val();
         if (v?.a) ok(v.a);
-        else if (v?.e) no(err(v.e === 'busy' ? `${name} verschickt gerade schon viel. Versuch es gleich nochmal.` : `${name} hat die Datei nicht mehr.`, { final: true }));
+        else if (v?.e) no(err(v.e === 'busy' ? `${name} verschickt gerade schon viel. Versuch es gleich nochmal.` : `${name} hat die Datei nicht mehr.`, { final: true, later: v.e === 'busy' }));
       }, () => no(err('Keine Berechtigung')));
     });
     onDisconnect(ask).remove().catch(() => {});
     await set(ask, { k: f.k, o: pc.localDescription.sdp });
     const quick = state.friends.has(owner) && presenceOf(owner) === 'offline'; // sieht offline aus (oder ist unsichtbar) → kurz probieren
-    const sdp = await Promise.race([within(answer, quick ? 6000 : 12_000, offline, { final: true }), broken]);
+    const sdp = await Promise.race([within(answer, quick ? 6000 : 12_000, offline, { final: true, later: true }), broken]);
     await pc.setRemoteDescription({ type: 'answer', sdp });
     await Promise.race([within(Promise.resolve(isOpen(dc)), 15_000, `Keine direkte Verbindung zu ${name} möglich.`), broken]);
     j.wait = false;
     let last = Date.now();
+    // Kommt die Festplatte nicht hinterher, macht der andere kurz Pause (ab 1.8.3)
+    have.fail = fail;
+    have.flow = () => {
+      if (!have.disk || held === (held ? have.open > 16 * MB : have.open > 64 * MB) || dc.readyState !== 'open') return;
+      held = !held; last = Date.now();
+      dc.send(JSON.stringify({ hold: held }));
+    };
     const all = new Promise(ok => {
       dc.onmessage = e => {
         last = Date.now();
@@ -731,8 +825,10 @@ async function pull(f, owner, name, j, have) {
           if ('slow' in m) j.slow = !!m.slow;
           return;
         }
-        have.buf.push(e.data); have.n += e.data.byteLength; have.got += e.data.byteLength; j.got = have.got;
-        if (have.n > 8 * MB) { have.blobs.push(new Blob(have.buf)); have.buf = []; have.n = 0; } // nicht alles im Arbeitsspeicher halten
+        if (have.dead) return;
+        if (have.got + e.data.byteLength > f.size) return fail(err('Es kam mehr an, als die Datei groß ist.', { final: true }));
+        have.got += e.data.byteLength; j.got = have.got;
+        have.put(e.data); have.flow?.();
         tick(f.k, j);
         if (have.got >= f.size) ok();
       };
@@ -740,7 +836,7 @@ async function pull(f, owner, name, j, have) {
     dc.onclose = () => fail(err(`Die Verbindung zu ${name} ist abgebrochen.`));
     pc.onconnectionstatechange = () => { if (pc.connectionState === 'failed') fail(err(`Die Verbindung zu ${name} ist abgebrochen.`)); };
     beat = setInterval(() => {
-      if (Date.now() - last > 25_000) fail(err(`${name} schickt nichts mehr.`));
+      if (!held && Date.now() - last > 25_000) fail(err(`${name} schickt nichts mehr.`));
       if (dc.readyState === 'open') dc.send(JSON.stringify({ max: rate() }));
     }, 3000);
     dc.send(JSON.stringify({ from: have.got, max: rate() }));
@@ -748,7 +844,7 @@ async function pull(f, owner, name, j, have) {
   } finally {
     clearInterval(beat); off?.();
     j.ac.signal.removeEventListener('abort', onStop);
-    dc.onclose = null; pc.close();
+    dc.onclose = null; pc.close(); have.fail = have.flow = () => {};
     remove(ask).catch(() => {}); remove(reply).catch(() => {});
     onDisconnect(ask).cancel().catch(() => {});
   }
@@ -766,7 +862,7 @@ let serving = 0;
 async function serve(from, id, q) {
   const back = sig(from, myUid(), id);
   let pc = null;
-  serving++;
+  serving++; stayAwake();
   try {
     if (serving > 8) return await set(back, { e: 'busy' });
     const src = KEY.test(q.k) ? await source(q.k) : null;
@@ -779,9 +875,9 @@ async function serve(from, id, q) {
     await set(back, { a: pc.localDescription.sdp });
     const dc = await within(got, 20_000, 'Keine Verbindung');
     dc.binaryType = 'arraybuffer'; dc.bufferedAmountLowThreshold = 512 * 1024;
-    let max = 0, start;
+    let max = 0, hold = false, start;
     const begin = new Promise(ok => { start = ok; });
-    dc.onmessage = e => { try { const m = JSON.parse(e.data); if ('max' in m) max = Math.max(0, Number(m.max) || 0); if ('from' in m) start(Math.max(0, Math.floor(Number(m.from)) || 0)); } catch {} };
+    dc.onmessage = e => { try { const m = JSON.parse(e.data); if ('max' in m) max = Math.max(0, Number(m.max) || 0); if ('hold' in m) hold = !!m.hold; if ('from' in m) start(Math.max(0, Math.floor(Number(m.from)) || 0)); } catch {} };
     const gone = new Promise(ok => { dc.onclose = ok; pc.onconnectionstatechange = () => { if (['failed', 'closed'].includes(pc.connectionState)) ok(); }; });
     let pos = await within(begin, 20_000, 'Keine Anfrage'), slow = null;
     dc.send(JSON.stringify({ size: src.size }));
@@ -792,6 +888,7 @@ async function serve(from, id, q) {
         n = Math.min(low ? CHUNK / 4 : CHUNK, block.byteLength - i); // neben einem Stream in kleinen Häppchen
         if (low !== slow) { slow = low; dc.send(JSON.stringify({ slow })); }
         await pace(n, isFinite(limit) ? limit : 0);
+        while (hold && dc.readyState === 'open') await sleep(50);
         if (dc.bufferedAmount > 2 * MB) await Promise.race([new Promise(ok => dc.addEventListener('bufferedamountlow', ok, { once: true })), gone]);
         if (dc.readyState === 'open') dc.send(new Uint8Array(block, i, n));
       }
@@ -800,7 +897,7 @@ async function serve(from, id, q) {
     await Promise.race([gone, sleep(60_000)]); // der Empfänger trennt, sobald alles da ist
   } catch (e) { console.warn('Datei verschicken', e?.message); }
   finally {
-    serving--;
+    serving--; stayAwake();
     pc?.close();
     remove(back).catch(() => {});
     remove(sig(myUid(), from, id)).catch(() => {});
@@ -812,6 +909,7 @@ export function startFiles() {
   stopFiles();
   import('./call.js').then(m => { callMod = m; }); import('./voice.js').then(m => { voiceMod = m; }); import('./play.js').then(m => { playMod = m; });
   offs.push(on('msgs-rendered', hydrate), on('nav', () => closeView()));
+  desktop?.files?.parts().then(p => { for (const [k, n] of Object.entries(p)) { halves.set(k, n); if (known.has(k)) paint(k); } }).catch(() => {});
   if (!rtdb) return;
   const seen = new Set();
   let first = true;
