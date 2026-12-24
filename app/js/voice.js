@@ -3,6 +3,7 @@
 // (wer ist im Kanal + Verbindungsaufbau) und räumt automatisch auf, wenn jemand die Verbindung verliert.
 import { rtdb, ref, onValue, set, remove, onDisconnect, push, rtdbUpdate, emulator } from './firebase.js';
 import { iceServers } from './firebase-config.js';
+import { direct } from './direct.js';
 import { state, emit, on, setCleanup } from './state.js';
 import { settings, onSetting } from './settings-store.js';
 import { callState, getMic, level, micShouldBeOn, setEncoding, preferH264, boostSdp, openStreamPicker, fpsTxt, newBwGuard, guardScreenBitrate, guardNote, smoothReceiver, screenIsStill, streamLogRecv, streamLogSend, senderLimit, slimNote, inCall, hangupIfAny, toggleMute, toggleDeaf } from './call.js';
@@ -242,7 +243,7 @@ function newPC(v, p) {
   try { p.pc?.close(); } catch {}
   const pc = new RTCPeerConnection({ iceServers, bundlePolicy: 'max-bundle' });
   Object.assign(p, { pc, remote: {}, candSeen: new Set(), candQ: [], outQ: [], sent: false, state: 'connecting', sendingScreen: false, analyser: null });
-  pc.onicecandidate = e => { if (e.candidate && p.pc === pc) sendCand(p, JSON.parse(JSON.stringify(e.candidate.toJSON()))); };
+  pc.onicecandidate = e => { if (e.candidate && p.pc === pc) sendCand(p, JSON.parse(JSON.stringify(direct(e.candidate.toJSON())))); };
   pc.ontrack = e => onTrack(v, p, pc, e);
   pc.ondatachannel = e => { if (p.pc === pc) setupCtl(v, p, e.channel); };
   pc.onconnectionstatechange = () => onConn(v, p, pc);
@@ -302,7 +303,7 @@ async function onSignal(v, p, val) {
     for (const [k, c] of Object.entries(val.c)) {
       if (p.candSeen.has(k) || c.n !== p.n) continue;
       p.candSeen.add(k);
-      const { n, ...cand } = c;
+      const { n, ...raw } = c, cand = direct(raw);
       if (p.pc.remoteDescription) p.pc.addIceCandidate(cand).catch(() => {});
       else p.candQ.push(cand);
     }

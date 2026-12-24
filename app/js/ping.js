@@ -4,6 +4,7 @@
 // der Anruf gut lief (gemessen in 111 Minuten: 80 % der Sprünge waren eine einzige Messung). Darum zählt die Mitte der letzten 5 Messungen:
 // Ein Ausreißer fällt raus, und bleibt es länger schlecht, steht das auch da.
 import { desktop } from './desktop.js';
+import { isVpn } from './direct.js';
 
 // Eine Verbindung auslesen, jede Sekunde. st merkt sich die Messungen, st.mid ist der Wert zum Anzeigen
 export function readPing(st, stats) {
@@ -11,10 +12,14 @@ export function readPing(st, stats) {
   const r = usedPair(stats);
   if (r?.currentRoundTripTime == null) return st.mid;
   if (st.id !== r.id) { st.id = r.id; st.n = -1; st.last = []; }
+  st.vpn = overVpn(stats, r);
   if (st.n !== r.responsesReceived) { st.n = r.responsesReceived; st.last = [...st.last, Math.round(r.currentRoundTripTime * 1000)].slice(-5); }
   st.mid = [...st.last].sort((a, b) => a - b)[(st.last.length - 1) >> 1];
   return st.mid;
 }
+const overVpn = (stats, r) => isVpn(stats.get(r.localCandidateId)?.address);
+// Läuft diese Verbindung direkt oder über ein VPN? (nur die Art, nie die Adresse)
+export async function wayOf(pc) { const s = await pc.getStats(), r = usedPair(s); return !r ? '?' : overVpn(s, r) ? 'VPN' : 'direkt'; }
 export function usedPair(stats) {
   let id;
   stats?.forEach(r => { if (r.type === 'transport') id = r.selectedCandidatePairId; });
@@ -51,13 +56,13 @@ export function showPing(box, list) {
       ownLine().then(o => { own = o; ok.forEach(p => p.send({ t: 'rc', a: 'ln', ms: o.best, to: o.worst })); }, () => { own = null; }).finally(() => { ownAt = Date.now(); });
     }
     let note = ''; // fürs Protokoll (nur auf diesem PC, ohne Namen)
-    if (now - noteAt > (hangs ? 5_000 : 30_000)) { noteAt = now; note = `Ping ${ok.map(p => `${p.st.mid}ms (${p.st.last.join(' ')}) dort=${lineOf(p.uid) || '-'}`).join(' | ')} eigene=${own ? span(own) : '-'}`; }
+    if (now - noteAt > (hangs ? 5_000 : 30_000)) { noteAt = now; note = `Ping ${ok.map(p => `${p.st.mid}ms (${p.st.last.join(' ')}) weg=${p.st.vpn ? 'VPN' : 'direkt'} dort=${lineOf(p.uid) || '-'}`).join(' | ')} eigene=${own ? span(own) : '-'}`; }
     desktop?.callAlive?.(note); // hält das WLAN ruhig, solange der Anruf läuft (electron/main.js)
   }
   if (!box) return;
   const ms = ok.length ? Math.round(ok.reduce((sum, p) => sum + p.st.mid, 0) / ok.length) : null;
   box.textContent = ms == null ? '' : `${ms} ms`;
   box.className = `vp-ping ${ms < 80 ? 'good' : ms < 180 ? 'mid' : 'bad'}`;
-  const tip = [...ok.map(p => `${p.name}: ${p.st.mid} ms${lineOf(p.uid) && ` · Leitung bei ${p.name}: ${lineOf(p.uid)}`}`), own ? `Deine eigene Leitung: ${span(own)}` : ''].filter(Boolean).join('\n');
+  const tip = [...ok.map(p => `${p.name}: ${p.st.mid} ms${p.st.vpn ? ' (Umweg über ein VPN, direkt ging es nicht)' : ''}${lineOf(p.uid) && ` · Leitung bei ${p.name}: ${lineOf(p.uid)}`}`), own ? `Deine eigene Leitung: ${span(own)}` : ''].filter(Boolean).join('\n');
   if (box.title !== tip) box.title = tip;
 }

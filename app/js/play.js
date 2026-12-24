@@ -12,6 +12,7 @@ import { state, emit, on } from './state.js';
 import { settings, setSetting } from './settings-store.js';
 import { emulator } from './firebase.js';
 import { iceServers } from './firebase-config.js';
+import { direct } from './direct.js';
 import { el, esc, icon, toast, openModal } from './ui.js';
 import { resolveGame } from './activity.js';
 import { remoteBusy, canPlay } from './remote.js';
@@ -52,7 +53,7 @@ export function playMsg(ctx, m) {
   if (!p || p.uid !== ctx.uid) return;
   if (m.a === 'ok' && p.role === 'owner' && !p.live) { clearTimeout(p.timer); p.live = true; startStream(p); }
   else if (m.a === 'sdp') onSdp(p, m.d);
-  else if (m.a === 'ice') { if (p.ready) p.pc.addIceCandidate(m.c).catch(() => {}); else (p.ice ||= []).push(m.c); }
+  else if (m.a === 'ice') { const c = direct(m.c); if (p.ready) p.pc.addIceCandidate(c).catch(() => {}); else (p.ice ||= []).push(c); }
   else if (m.a === 'off') {
     const n = nameFor(p.uid);
     end(p.role === 'player' ? `${n} hat das Spielen beendet.` : p.live ? `${n} spielt nicht mehr.`
@@ -165,13 +166,13 @@ async function startStream(p) {
   p.sender = tx.sender;
   try {
     await pc.setLocalDescription(await pc.createOffer());
-    p.ctx.send({ t: 'pg', a: 'sdp', d: { type: 'offer', sdp: pc.localDescription.sdp } });
+    p.ctx.send({ t: 'pg', a: 'sdp', d: { type: 'offer', sdp: direct(pc.localDescription.sdp) } });
   } catch (e) { console.warn('play offer', e); if (P === p) end('Die Verbindung ließ sich nicht aufbauen.'); }
 }
 
 function connect(p) {
   const pc = p.pc = new RTCPeerConnection({ iceServers, bundlePolicy: 'max-bundle' });
-  pc.onicecandidate = e => { if (e.candidate && P === p) p.ctx.send({ t: 'pg', a: 'ice', c: e.candidate.toJSON() }); };
+  pc.onicecandidate = e => { if (e.candidate && P === p) p.ctx.send({ t: 'pg', a: 'ice', c: direct(e.candidate.toJSON()) }); };
   pc.ondatachannel = e => channel(p, e.channel);
   pc.ontrack = e => { if (P === p) p.view?.track(e); };
   pc.onconnectionstatechange = () => {
@@ -201,7 +202,7 @@ async function onSdp(p, d) {
       await pc.setRemoteDescription(boostSdp(d, true));
       pc.getTransceivers().forEach(t => { t.direction = 'recvonly'; });
       await pc.setLocalDescription(await pc.createAnswer());
-      p.ctx.send({ t: 'pg', a: 'sdp', d: { type: 'answer', sdp: pc.localDescription.sdp } });
+      p.ctx.send({ t: 'pg', a: 'sdp', d: { type: 'answer', sdp: direct(pc.localDescription.sdp) } });
     } else if (d?.type === 'answer' && p.role === 'owner' && p.pc?.signalingState === 'have-local-offer') {
       await p.pc.setRemoteDescription(boostSdp(d, true));
       await pickCodec(p.sender, p.uid, Q().h, Q().fps);

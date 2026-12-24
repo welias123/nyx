@@ -1,6 +1,7 @@
 // Sprach-/Videoanrufe & Bildschirm teilen (WebRTC, direkt von PC zu PC; Firestore nur zum Verbinden)
 import { db, doc, collection, setDoc, updateDoc, onSnapshot, addDoc, query, where, serverTimestamp, emulator } from './firebase.js';
 import { iceServers } from './firebase-config.js';
+import { direct } from './direct.js';
 import { state, emit, on } from './state.js';
 import { settings, setSetting, onSetting } from './settings-store.js';
 import { sendCallLog } from './chat.js';
@@ -173,7 +174,7 @@ function newCall({ id, ref, role, peer, mic, video }) {
 
 function createPC() {
   const pc = new RTCPeerConnection({ iceServers, bundlePolicy: 'max-bundle' });
-  pc.onicecandidate = e => { if (e.candidate) pushCandidate(e.candidate.toJSON()); };
+  pc.onicecandidate = e => { if (e.candidate) pushCandidate(direct(e.candidate.toJSON())); };
   pc.ontrack = e => onRemoteTrack(e, pc);
   pc.onconnectionstatechange = () => onConnState(pc.connectionState);
   return pc;
@@ -189,7 +190,7 @@ function flushCandidates() { const q = C.candQueue; C.candQueue = []; q.forEach(
 async function addRemoteCandidate(cand) {
   if (!C) return;
   if (!C.pc.remoteDescription) { C.remoteCandQueue.push(cand); return; }
-  try { await C.pc.addIceCandidate(cand); } catch (e) { console.warn('addIceCandidate', e); }
+  try { await C.pc.addIceCandidate(direct(cand)); } catch (e) { console.warn('addIceCandidate', e); }
 }
 async function flushRemoteCandidates() { const q = C.remoteCandQueue; C.remoteCandQueue = []; for (const c of q) await addRemoteCandidate(c); }
 
@@ -318,7 +319,7 @@ export function boostSdp(desc, instant = false) {
   if (!desc?.sdp) return desc;
   const k = instant ? PLAY_KBPS : { start: START_KBPS, min: MIN_KBPS, max: MAX_KBPS };
   const extra = `x-google-start-bitrate=${k.start};x-google-min-bitrate=${k.min};x-google-max-bitrate=${k.max}`;
-  const sdp = desc.sdp.split(/\r\n(?=m=)/).map(sec => {
+  const sdp = direct(desc.sdp).split(/\r\n(?=m=)/).map(sec => {
     if (!sec.startsWith('m=video')) return sec;
     // „Bild sofort zeigen“ (playout-delay) nur für „Play Game by Stream“. Normale Streams behalten ihren Puffer gegen Ruckler.
     if (!instant) sec = noRepair(sec.replace(/\r\na=extmap:[^\r\n]*\/playout-delay(?=\r\n|$)/g, ''));
@@ -399,6 +400,7 @@ function watchRender(video, st) {
   video.requestVideoFrameCallback(cb);
 }
 export function streamLogRecv(st, tag, rep, pcRep, video, extra = '') {
+  state.watchAt = Date.now();
   let i; rep.forEach(r => { if (r.type === 'inbound-rtp' && r.kind === 'video') i = r; });
   if (!i) return;
   watchRender(video, st);
@@ -424,6 +426,7 @@ export function streamLogRecv(st, tag, rep, pcRep, video, extra = '') {
   return fps; // wirklich angezeigte Bilder pro Sekunde
 }
 export function streamLogSend(st, tag, rep, track, extra = '') {
+  state.sendAt = Date.now();
   let o, ri; rep.forEach(r => { if (r.type === 'outbound-rtp' && r.kind === 'video') o = r; if (r.type === 'remote-inbound-rtp' && r.kind === 'video') ri = r; });
   if (!o) return;
   const ns = track?.nyxStats ? { ...track.nyxStats } : null;

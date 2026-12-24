@@ -11,6 +11,9 @@ import {
   ref, onValue, set, remove, onDisconnect,
 } from './firebase.js';
 import { iceServers } from './firebase-config.js';
+import { direct } from './direct.js';
+import { say, newPour, newTake } from './pipe.js';
+import { wayOf } from './ping.js';
 import { state, on, myUid } from './state.js';
 import { settings } from './settings-store.js';
 import { desktop } from './desktop.js';
@@ -21,7 +24,7 @@ const CLOUD_MAX = 8 * MB;          // bis hierhin liegt die Datei in Firestore, 
 const MAX_FILES = 10;
 const PART = 960_000;              // ein Firestore-Dokument darf höchstens 1 MiB haben
 const PART_SLOW = 100_000;         // kleine Häppchen, solange ein Stream läuft
-const CHUNK = 64 * 1024;           // Häppchen von PC zu PC
+const CHUNK = 16 * 1024;           // Häppchen von PC zu PC bei Freunden mit alter Version
 const CACHE_MAX = 1500 * MB, CACHE_ONE = 600 * MB;
 const MAX_PX = 4.2e6;              // größere Bilder werden verkleinert (4,2 Megapixel ≈ 2700 × 1550)
 
@@ -43,8 +46,12 @@ const stopped = () => err('Abgebrochen', { stopped: true });
 // ---------- Rücksicht auf Anruf und Stream ----------
 let callMod = null, voiceMod = null, playMod = null;
 const streaming = () => Date.now() - (state.streamAt || 0) < 5000 || !!playMod?.playBusy();
-// Bytes pro Sekunde, 0 = volle Leitung: Ein Stream verträgt kaum etwas daneben, ein Anruf etwas mehr
-const rate = () => (streaming() ? 150_000 : callMod?.inCall() || voiceMod?.inVoice() ? 750_000 : 0);
+const calling = () => !!(callMod?.inCall() || voiceMod?.inVoice());
+// Von PC zu PC regelt pipe.js das Tempo selbst: 0 = frei, 1 = Anruf, 2 = daneben läuft ein Stream in dieselbe Richtung (dann sehr vorsichtig)
+const mode = at => (Date.now() - (at || 0) < 5000 || playMod?.playBusy() ? 2 : calling() ? 1 : 0);
+// Fester Deckel für Firestore und für Freunde mit alter Version. Bytes pro Sekunde, 0 = volle Leitung
+const rate = () => (streaming() ? 150_000 : calling() ? 750_000 : 0);
+const oldRate = () => rate() || 1_500_000; // ganz ohne Deckel läuft bei der alten Art der Router über, und dann geht fast nichts mehr
 let nextAt = 0;
 async function pace(bytes, limit = rate()) {
   if (!limit) return;
@@ -486,7 +493,7 @@ function info(e) {
     if (j.away) return `${percent(f, j.got)} % · wartet auf ${name}, geht dann von selbst weiter`;
     if (j.wait) return `Verbinde mit ${name}…`;
     const left = j.speed > 0 ? (f.size - j.got) / j.speed : 0;
-    return `${percent(f, j.got)} %${j.speed ? ` · ${de(j.speed / 1e6)} MB/s` : ''}${left > 5 ? ` · noch ${fmtLeft(left)}` : ''}${j.slow ? ' · langsam wegen Stream' : ''}`;
+    return `${percent(f, j.got)} %${j.speed ? ` · ${de(j.speed / 1e6)} MB/s` : ''}${left > 5 ? ` · noch ${fmtLeft(left)}` : ''}${j.slow ? ' · langsam wegen Stream' : j.vpn ? ' · langsam wegen VPN' : ''}`;
   }
   if (halves.get(f.k) > 0) return `${percent(f, halves.get(f.k))} % von ${fmtSize(f.size)} geladen – klicken zum Weitermachen`;
   if (failed.has(f.k)) return 'Nicht geladen – nochmal klicken';
@@ -785,7 +792,7 @@ async function pull(f, owner, name, j, have) {
   const id = newKey(), ask = sig(owner, myUid(), id), reply = sig(myUid(), owner, id);
   const pc = new RTCPeerConnection({ iceServers }), dc = pc.createDataChannel('file');
   dc.binaryType = 'arraybuffer';
-  let off = null, beat = 0, held = false, fail;
+  let off = null, beat = 0, beats = 0, held = false, take = null, fail;
   const broken = new Promise((_, no) => { fail = no; });
   broken.catch(() => {});
   const onStop = () => fail(stopped());
@@ -802,10 +809,10 @@ async function pull(f, owner, name, j, have) {
       }, () => no(err('Keine Berechtigung')));
     });
     onDisconnect(ask).remove().catch(() => {});
-    await set(ask, { k: f.k, o: pc.localDescription.sdp });
+    await set(ask, { k: f.k, o: direct(pc.localDescription.sdp) });
     const quick = state.friends.has(owner) && presenceOf(owner) === 'offline'; // sieht offline aus (oder ist unsichtbar) → kurz probieren
     const sdp = await Promise.race([within(answer, quick ? 6000 : 12_000, offline, { final: true, later: true }), broken]);
-    await pc.setRemoteDescription({ type: 'answer', sdp });
+    await pc.setRemoteDescription(direct({ type: 'answer', sdp }));
     await Promise.race([within(Promise.resolve(isOpen(dc)), 15_000, `Keine direkte Verbindung zu ${name} möglich.`), broken]);
     j.wait = false;
     let last = Date.now();
@@ -817,32 +824,39 @@ async function pull(f, owner, name, j, have) {
       dc.send(JSON.stringify({ hold: held }));
     };
     const all = new Promise(ok => {
-      dc.onmessage = e => {
+      const put = b => {
+        if (have.dead) return;
+        if (have.got + b.byteLength > f.size) return fail(err('Es kam mehr an, als die Datei groß ist.', { final: true }));
         last = Date.now();
+        have.got += b.byteLength; j.got = have.got;
+        have.put(b); have.flow?.();
+        tick(f.k, j);
+        if (have.got >= f.size) ok();
+      };
+      dc.onmessage = e => {
         if (typeof e.data === 'string') {
           const m = JSON.parse(e.data);
+          if (m.p != null || m.l) return take?.msg(m);
+          last = Date.now();
+          if (m.v >= 2) take ||= newTake(dc, { at: have.got, ice: iceServers, fix: direct, put }); // schnelle Art (ab 1.8.4)
           if (m.size && m.size !== f.size) fail(err('Die Datei wurde inzwischen geändert.', { final: true }));
           if ('slow' in m) j.slow = !!m.slow;
           return;
         }
-        if (have.dead) return;
-        if (have.got + e.data.byteLength > f.size) return fail(err('Es kam mehr an, als die Datei groß ist.', { final: true }));
-        have.got += e.data.byteLength; j.got = have.got;
-        have.put(e.data); have.flow?.();
-        tick(f.k, j);
-        if (have.got >= f.size) ok();
+        if (take) take.data(e.data); else put(e.data);
       };
     });
     dc.onclose = () => fail(err(`Die Verbindung zu ${name} ist abgebrochen.`));
     pc.onconnectionstatechange = () => { if (pc.connectionState === 'failed') fail(err(`Die Verbindung zu ${name} ist abgebrochen.`)); };
     beat = setInterval(() => {
       if (!held && Date.now() - last > 25_000) fail(err(`${name} schickt nichts mehr.`));
-      if (dc.readyState === 'open') dc.send(JSON.stringify({ max: rate() }));
+      say(dc, { max: oldRate(), mode: mode(state.watchAt) });
+      if (beats++ % 3 === 0) wayOf(pc).then(w => { j.vpn = w === 'VPN'; desktop?.callAlive?.(`Datei laden ${((j.speed || 0) / 1e6).toFixed(2)} MB/s weg=${w}`); }).catch(() => {}); // hält auch das WLAN ruhig
     }, 3000);
-    dc.send(JSON.stringify({ from: have.got, max: rate() }));
+    say(dc, { from: have.got, max: oldRate(), mode: mode(state.watchAt), v: 2 });
     await Promise.race([all, broken]);
   } finally {
-    clearInterval(beat); off?.();
+    clearInterval(beat); off?.(); take?.close();
     j.ac.signal.removeEventListener('abort', onStop);
     dc.onclose = null; pc.close(); have.fail = have.flow = () => {};
     remove(ask).catch(() => {}); remove(reply).catch(() => {});
@@ -861,7 +875,7 @@ async function source(k) {
 let serving = 0;
 async function serve(from, id, q) {
   const back = sig(from, myUid(), id);
-  let pc = null;
+  let pc = null, pour = null, notes = 0;
   serving++; stayAwake();
   try {
     if (serving > 8) return await set(back, { e: 'busy' });
@@ -869,25 +883,44 @@ async function serve(from, id, q) {
     if (!src) return await set(back, { e: 'gone' });
     pc = new RTCPeerConnection({ iceServers });
     const got = new Promise(ok => { pc.ondatachannel = e => ok(e.channel); });
-    await pc.setRemoteDescription({ type: 'offer', sdp: String(q.o) });
+    await pc.setRemoteDescription(direct({ type: 'offer', sdp: String(q.o) }));
     await pc.setLocalDescription(await pc.createAnswer());
     await gathered(pc);
-    await set(back, { a: pc.localDescription.sdp });
+    await set(back, { a: direct(pc.localDescription.sdp) });
     const dc = await within(got, 20_000, 'Keine Verbindung');
     dc.binaryType = 'arraybuffer'; dc.bufferedAmountLowThreshold = 512 * 1024;
-    let max = 0, hold = false, start;
+    let max = 0, theirs = 0, v = 1, hold = false, start;
     const begin = new Promise(ok => { start = ok; });
-    dc.onmessage = e => { try { const m = JSON.parse(e.data); if ('max' in m) max = Math.max(0, Number(m.max) || 0); if ('hold' in m) hold = !!m.hold; if ('from' in m) start(Math.max(0, Math.floor(Number(m.from)) || 0)); } catch {} };
+    dc.onmessage = e => {
+      try {
+        const m = JSON.parse(e.data);
+        if (m.r || m.l) return pour?.msg(m);
+        if ('max' in m) max = Math.max(0, Number(m.max) || 0);
+        if ('mode' in m) theirs = [0, 1, 2].includes(m.mode) ? m.mode : 1;
+        if ('hold' in m) hold = !!m.hold;
+        if ('from' in m) { v = m.v || 1; start(Math.max(0, Math.floor(Number(m.from)) || 0)); }
+      } catch {}
+    };
     const gone = new Promise(ok => { dc.onclose = ok; pc.onconnectionstatechange = () => { if (['failed', 'closed'].includes(pc.connectionState)) ok(); }; });
     let pos = await within(begin, 20_000, 'Keine Anfrage'), slow = null;
-    dc.send(JSON.stringify({ size: src.size }));
+    if (v >= 2) { // schnelle Art: pipe.js
+      let over = false;
+      gone.then(() => { over = true; });
+      const both = () => { const m = Math.max(mode(state.sendAt), theirs); if ((m === 2) !== slow) { slow = m === 2; say(dc, { slow }); } return m; };
+      say(dc, { size: src.size, v: 2 });
+      pour = newPour(dc, { src, pos, ice: iceServers, fix: direct, mode: both, hold: () => hold, alive: () => !over && dc.readyState === 'open' });
+      notes = setInterval(() => wayOf(pc).then(w => desktop?.callAlive?.(`Datei senden ${pour.note()} art=${both()} weg=${w}`)).catch(() => {}), 10_000);
+      await pour.run();
+      return await Promise.race([gone, sleep(60_000)]);
+    }
+    say(dc, { size: src.size });
     while (pos < src.size && dc.readyState === 'open') {
       const block = await src.read(pos, Math.min(pos + 1024 * 1024, src.size));
       for (let i = 0, n = 0; i < block.byteLength && dc.readyState === 'open'; i += n) {
-        const limit = [rate(), max].filter(Boolean).reduce((a, b) => Math.min(a, b), Infinity), low = limit < 500_000;
-        n = Math.min(low ? CHUNK / 4 : CHUNK, block.byteLength - i); // neben einem Stream in kleinen Häppchen
+        const limit = Math.min(oldRate(), max || Infinity), low = limit < 500_000;
+        n = Math.min(CHUNK, block.byteLength - i);
         if (low !== slow) { slow = low; dc.send(JSON.stringify({ slow })); }
-        await pace(n, isFinite(limit) ? limit : 0);
+        await pace(n, limit);
         while (hold && dc.readyState === 'open') await sleep(50);
         if (dc.bufferedAmount > 2 * MB) await Promise.race([new Promise(ok => dc.addEventListener('bufferedamountlow', ok, { once: true })), gone]);
         if (dc.readyState === 'open') dc.send(new Uint8Array(block, i, n));
@@ -897,8 +930,8 @@ async function serve(from, id, q) {
     await Promise.race([gone, sleep(60_000)]); // der Empfänger trennt, sobald alles da ist
   } catch (e) { console.warn('Datei verschicken', e?.message); }
   finally {
-    serving--; stayAwake();
-    pc?.close();
+    serving--; stayAwake(); clearInterval(notes);
+    pour?.close(); pc?.close();
     remove(back).catch(() => {});
     remove(sig(myUid(), from, id)).catch(() => {});
   }
