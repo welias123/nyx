@@ -9,6 +9,7 @@ export const DEFAULTS = {
   inputVolume: 100,
   outputVolume: 100,
   noiseMode: 'normal',   // Geräuschunterdrückung: off, normal oder strong (mic.js)
+  cleanVoicemod: true,   // Voicemod und Soundboards unverändert senden (mic.js)
   echoCancellation: true,
   autoGain: true,
   pushToTalk: false,

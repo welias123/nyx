@@ -352,7 +352,7 @@ async function attachTracks(p) {
 
 function applyEncodings(p) {
   if (!V || p.tx.length < 4) return;
-  setEncoding(p.tx[0].sender, V.bitrate, undefined);
+  setEncoding(p.tx[0].sender, V.mic.clean ? Math.max(V.bitrate, 128_000) : V.bitrate, undefined); // Soundboard braucht mehr als Stimme
   if (V.cam) setEncoding(p.tx[1].sender, 1_500_000, 30, 'balanced', 1, 'low');
   if (p.sendingScreen) setEncoding(p.tx[2].sender, (p.bwGuard?.q === V.screenQ && p.bwGuard.cap) || V.screenQ.br, V.screenQ.fps, 'maintain-resolution', V.screenScale).then(() => sharpen(p));
 }
@@ -397,15 +397,15 @@ onSetting(async k => {
   if (k === 'inputVolume') V.mic.gain.gain.value = settings.inputVolume / 100;
   if (['outputDevice', 'outputVolume'].includes(k)) applyOutput();
   if (k === 'pushToTalk') applyMic();
-  if (k === 'noiseMode') { const box = $('#voice-panel'); if (box) renderVoiceRoomPanel(box); }
-  if (['inputDevice', 'noiseMode', 'echoCancellation', 'autoGain'].includes(k)) {
+  if (['inputDevice', 'noiseMode', 'cleanVoicemod', 'echoCancellation', 'autoGain'].includes(k)) {
     const turn = ++micTurn, v = V;
     try {
       const m = await getMic();
       if (V !== v || turn !== micTurn) return closeMic(m); // schon weg oder schon wieder umgeschaltet
       const old = V.mic; V.mic = m;
       for (const p of V.peers.values()) if (p.tx[0]) await p.tx[0].sender.replaceTrack(m.track);
-      applyMic();
+      applyMic(); V.peers.forEach(applyEncodings);
+      const box = $('#voice-panel'); if (box) renderVoiceRoomPanel(box);
       closeMic(old);
     } catch (e) { toast(`Mikrofon wechseln fehlgeschlagen: ${e.message}`, 'error'); }
   }

@@ -117,8 +117,7 @@ export function initCallHotkeys() {
     if (k === 'inputVolume') C.mic.gain.gain.value = settings.inputVolume / 100;
     if (['outputDevice', 'outputVolume'].includes(k)) applyOutput();
     if (k === 'pushToTalk') applyMic();
-    if (['inputDevice', 'noiseMode', 'echoCancellation', 'autoGain'].includes(k)) refreshMic();
-    if (k === 'noiseMode') renderVoicePanel();
+    if (['inputDevice', 'noiseMode', 'cleanVoicemod', 'echoCancellation', 'autoGain'].includes(k)) refreshMic();
   });
   addEventListener('beforeunload', () => { if (C) updateDoc(C.ref, { status: 'ended' }).catch(() => {}); });
 }
@@ -133,7 +132,7 @@ async function refreshMic() {
     const old = C.mic;
     C.mic = m;
     await C.tx[0].sender.replaceTrack(m.track);
-    applyMic();
+    applyMic(); renderVoicePanel();
     closeMic(old);
   } catch (e) { toast(`Mikrofon wechseln fehlgeschlagen: ${e.message}`, 'error'); }
 }
@@ -303,6 +302,8 @@ export function boostSdp(desc, instant = false) {
   const k = instant ? PLAY_KBPS : { start: START_KBPS, min: MIN_KBPS, max: MAX_KBPS };
   const extra = `x-google-start-bitrate=${k.start};x-google-min-bitrate=${k.min};x-google-max-bitrate=${k.max}`;
   const sdp = direct(desc.sdp).split(/\r\n(?=m=)/).map(sec => {
+    // Ohne „stereo“ packt WebRTC den Ton in Mono und nur für Sprache. Damit klingen Soundboard, Musik und Stream-Ton dumpf
+    if (sec.startsWith('m=audio') && !instant) { const pt = sec.match(/^a=rtpmap:(\d+) opus\//m)?.[1]; return pt ? sec.replace(new RegExp(`^(a=fmtp:${pt} )(?!.*stereo=)`, 'm'), '$1stereo=1;') : sec; }
     if (!sec.startsWith('m=video')) return sec;
     // „Bild sofort zeigen“ (playout-delay) nur für „Play Game by Stream“. Normale Streams behalten ihren Puffer gegen Ruckler.
     if (!instant) sec = noRepair(sec.replace(/\r\na=extmap:[^\r\n]*\/playout-delay(?=\r\n|$)/g, ''));

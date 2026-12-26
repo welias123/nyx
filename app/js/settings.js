@@ -268,6 +268,7 @@ const RENDER = {
       <p class="muted small">Geräuschunterdrückung: Hör sie dir oben an, mit „Test starten“ und „Mich selbst hören“.</p>
       <div class="radio-cards three" id="noise">${[['off', 'Aus', 'Man hört alles'], ['normal', 'Normal', 'Weniger Rauschen, zum Beispiel vom Lüfter'], ['strong', 'Stark', 'Auch Tastatur und Klicken gehen weg']].map(([v, t, d]) =>
         `<label class="rcard ${settings.noiseMode === v ? 'active' : ''}"><input type="radio" name="noise" data-set="noiseMode" value="${v}" ${settings.noiseMode === v ? 'checked' : ''}><b>${t}</b><small>${d}</small></label>`).join('')}</div>
+      ${toggleRow('cleanVoicemod', 'Voicemod &amp; Soundboard unverändert senden', 'Wenn Voicemod oder ein virtuelles Kabel als Mikrofon gewählt ist, schaltet Nyx dafür alle Filter ab')}
       ${toggleRow('echoCancellation', 'Echo-Unterdrückung', 'Verhindert, dass dein Freund sich selbst hört')}
       ${toggleRow('autoGain', 'Automatische Lautstärke', 'Gleicht leise und laute Stimme aus')}
       <h3>Kamera</h3>
@@ -331,7 +332,7 @@ const RENDER = {
     };
     loop.onchange = () => { if (test) test.out.gain.value = loop.checked ? 1 : 0; };
     root.addEventListener('change', e => {
-      if (testing && ['inputDevice', 'noiseMode', 'echoCancellation', 'autoGain'].includes(e.target.dataset.set)) startTest().catch(stopTest);
+      if (testing && ['inputDevice', 'noiseMode', 'cleanVoicemod', 'echoCancellation', 'autoGain'].includes(e.target.dataset.set)) startTest().catch(stopTest);
     });
 
     // Eingabemodus
