@@ -2,6 +2,7 @@
 // Die Aufnahme (Opus, ~24 kbit/s) liegt direkt in der Nachricht – kein extra Speicher, keine neuen Firebase-Regeln.
 import { settings } from './settings-store.js';
 import { el, icon, toast } from './ui.js';
+import { getMic, closeMic } from './mic.js';
 
 const MAX_SEC = 120;          // längste Sprachnachricht
 const BARS = 48;              // Balken in der Wellenform
@@ -18,23 +19,20 @@ export function attachVoiceRecorder(form, send) {
   if (form.querySelector('textarea')?.disabled) btn.disabled = true;
 
   let rec = null;   // laufende Aufnahme
-  const stopAll = r => { clearInterval(r.timer); cancelAnimationFrame(r.raf); r.stream.getTracks().forEach(t => t.stop()); r.ctx.close().catch(() => {}); r.bar.remove(); form.classList.remove('recording'); };
+  const stopAll = r => { clearInterval(r.timer); cancelAnimationFrame(r.raf); closeMic(r.mic); r.bar.remove(); form.classList.remove('recording'); };
 
   async function start() {
     if (rec) return;
-    const audio = { echoCancellation: settings.echoCancellation, noiseSuppression: settings.noiseSuppression, autoGainControl: settings.autoGain, channelCount: 1 };
-    if (settings.inputDevice && settings.inputDevice !== 'default') audio.deviceId = { exact: settings.inputDevice };
     const r = { pressed: true, chunks: [], levels: [], t0: 0 };
     rec = r;
-    try { r.stream = await navigator.mediaDevices.getUserMedia({ audio }).catch(() => navigator.mediaDevices.getUserMedia({ audio: true })); }
+    try { r.mic = await getMic(); }
     catch { rec = null; toast('Kein Mikrofon gefunden – prüfe die Spracheinstellungen.', 'error'); return; }
-    if (rec !== r || !r.pressed) { r.stream.getTracks().forEach(t => t.stop()); if (rec === r) rec = null; hint(); return; }
-    r.ctx = new AudioContext();
-    const an = r.ctx.createAnalyser(); an.fftSize = 1024;
-    r.ctx.createMediaStreamSource(r.stream).connect(an);
+    if (rec !== r || !r.pressed) { closeMic(r.mic); if (rec === r) rec = null; hint(); return; }
+    const an = r.mic.ctx.createAnalyser(); an.fftSize = 1024;
+    r.mic.gain.connect(an);
     const buf = new Float32Array(an.fftSize);
     const mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus') ? 'audio/webm;codecs=opus' : '';
-    r.mr = new MediaRecorder(r.stream, { ...(mime ? { mimeType: mime } : {}), audioBitsPerSecond: 24000 });
+    r.mr = new MediaRecorder(new MediaStream([r.mic.track]), { ...(mime ? { mimeType: mime } : {}), audioBitsPerSecond: 24000 });
     r.mr.ondataavailable = e => { if (e.data.size) r.chunks.push(e.data); };
     r.bar = el(`<div class="vm-recbar"><span class="vm-dot"></span><b class="vm-rt">0:00</b><div class="vm-live"></div><small>Loslassen = senden · Esc = abbrechen</small></div>`);
     form.append(r.bar); form.classList.add('recording');

@@ -375,7 +375,7 @@ kbd { display: inline-block; padding: 1px 7px; border-radius: 6px; background: v
 .vp-ping.good { color: var(--ok); } .vp-ping.mid { color: var(--warn); } .vp-ping.bad { color: var(--danger); }
 .icon-btn.hang { color: var(--danger); } .icon-btn.hang .ic { transform: rotate(135deg); }
 .icon-btn.hang:hover { background: var(--danger); color: #fff; }
-.vp-btns { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 8px; }
+.vp-btns { display: grid; grid-template-columns: 1fr 1fr 34px; gap: 6px; margin-top: 8px; }
 .vp-btn { display: flex; align-items: center; justify-content: center; gap: 6px; height: 32px; border-radius: 8px; background: rgba(255,255,255,.06); font-size: 12.5px; font-weight: 600; color: var(--muted); transition: all .15s; }
 .vp-btn .ic { width: 16px; height: 16px; }
 .vp-btn:hover { background: rgba(255,255,255,.12); color: var(--text); }
@@ -700,7 +700,7 @@ img.embed { display: block; max-width: min(420px, 100%); max-height: 320px; bord
 .meter b { display: block; height: 100%; width: 0; background: linear-gradient(90deg, var(--ok), #a3e635 60%, var(--warn) 85%, var(--danger)); transition: width .06s; box-shadow: 0 0 12px var(--ok); }
 .mini-toggle { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 13px; cursor: pointer; }
 .mini-toggle input { accent-color: var(--accent); }
-.radio-cards { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.radio-cards { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; } .radio-cards.three { grid-template-columns: repeat(3, 1fr); margin-bottom: 14px; }
 .rcard { display: flex; flex-direction: column; gap: 2px; padding: 14px; border-radius: 12px; border: 2px solid var(--line2); cursor: pointer; transition: all .2s; }
 .rcard input { display: none; }
 .rcard small { color: var(--muted); }
@@ -759,7 +759,7 @@ img.embed { display: block; max-width: min(420px, 100%); max-height: 320px; bord
   .chat-wrap.with-profile { grid-template-columns: 1fr 0; }
   .auth-hero { display: none; }
   .settings-ov { grid-template-columns: 1fr; } .st-nav { display: none; }
-  .st-inner { padding: 40px 20px 120px; } .two-col, .radio-cards { grid-template-columns: 1fr; }
+  .st-inner { padding: 40px 20px 120px; } .two-col, .radio-cards, .radio-cards.three { grid-template-columns: 1fr; }
 }
 .pc-games > span { grid-column: 1 / -1; }
 

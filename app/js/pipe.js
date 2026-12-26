@@ -19,12 +19,14 @@ const MIN = 60_000;
 export function newTempo(clock = () => performance.now()) {
   const T = { rate: 400_000, start: true, q: 0, base: 0, speed: 0 };
   let pings = [], seen = [], tops = [], best = 0, step = 0, calm = 0, clean = 0, dip = 0, used = 0, heard = clock();
+  let jam = 0, was = 0, others = false, probe = 0; // Stau, der nicht weggeht: Dann lädt jemand anderes mit
   const floor = () => Math.max(MIN, best * 0.15); // auch wenn andere die Leitung voll machen, etwas geht immer
   T.used = n => { used += n; };
-  T.limit = mode => Math.min(RULES[mode].max, clock() < dip ? T.rate * 0.4 : T.rate);
+  T.limit = mode => Math.min(RULES[mode].max, clock() < dip ? T.rate * (others ? 0.2 : 0.4) : T.rate);
   // So viel darf unterwegs sein. Es zählt das beste Tempo der letzten 3 Sekunden, sonst bremst sich Nyx nach einem kurzen Einbruch selbst immer weiter aus
-  T.window = () => Math.max(...tops.map(x => x.v), T.start ? T.rate : 0, MIN) * (T.base + 80) / 1000 + 48 * 1024;
+  T.window = () => Math.max(...tops.map(x => x.v), T.start ? T.rate : 0, MIN) * (T.base + 80 + (others ? T.q : 0)) / 1000 + 48 * 1024;
   T.quiet = () => clock() - heard;
+  T.others = () => others;
   // Rückmeldung vom Empfänger: Ping der letzten Messung (oder null) und wie viel insgesamt angekommen ist
   T.report = (ping, bytes, mode) => {
     const t = clock(), r = RULES[mode];
@@ -43,7 +45,17 @@ export function newTempo(clock = () => performance.now()) {
     const full = used > Math.min(r.max, T.rate) * (t - step) / 1000 * 0.7; // nur schneller werden, wenn das Tempo auch ausgenutzt war
     step = t; used = 0;
     if (T.q < 8) clean = t;
-    if (T.q > r.lo) T.start = false;
+    if (T.q <= r.lo) { jam = 0; others = false; } else { T.start = false; if (!jam) { jam = t; was = T.rate; } }
+    // Nyx ist schon viel langsamer, und der Stau bleibt trotzdem → er kommt von jemand anderem (ein Download auf demselben Anschluss).
+    // Immer weiter nachzugeben hilft dann keinem: Am 25.12.2026 blieben so nur 0,06 MB/s. Also holt sich Nyx seinen Teil, neben einem Stream aber nicht
+    if (!others && mode < 2 && jam && t - jam > 1500 && T.rate < was * 0.6) { others = true; probe = t + 4000; }
+    if (others) {
+      if (t > probe) { probe = t + 5000; dip = t + T.q + 150; } // kurz vom Gas: Geht der Stau dabei weg, war es doch der eigene
+      else if (t > calm && t > dip) {
+        if (T.speed < T.rate * 0.6) { T.rate = Math.max(floor(), T.speed * 1.1); calm = t + 400; } else if (full) T.rate = Math.min(r.max, T.rate * 1.04);
+      }
+      return;
+    }
     if (T.q > r.hi) {
       if (t > calm) { T.rate = Math.max(floor(), Math.min(T.rate * 0.9, T.speed * (T.q > r.hi * 4 ? 0.6 : 0.9))); tops = [{ t, v: T.speed }]; calm = t + T.base + 150; } // erst wirken lassen
     } else if (T.q <= r.lo && full && t > calm) T.rate = Math.min(r.max, T.rate * (T.start ? 1.08 : T.q < 5 ? 1.03 : 1.015));
@@ -100,7 +112,7 @@ export function newPour(dc, { src, pos, ice, fix, mode, hold, alive }) {
 
   return {
     tempo: T,
-    note: () => `${(T.speed / 1e6).toFixed(2)} MB/s takt=${(T.rate / 1e6).toFixed(2)} stau=${Math.round(T.q)}ms ping=${Math.round(T.base)}ms spuren=${usable().length} neu=${fresh}`, // fürs Protokoll
+    note: () => `${(T.speed / 1e6).toFixed(2)} MB/s takt=${(T.rate / 1e6).toFixed(2)} stau=${Math.round(T.q)}ms ping=${Math.round(T.base)}ms spuren=${usable().length} neu=${fresh}${T.others() ? ' andere laden mit' : ''}`, // fürs Protokoll
     msg(m) {
       if (m.l) { const x = all.get(m.l); if (m.a) x?.remote({ type: 'answer', sdp: String(m.a) }).catch(() => drop(x)); else if (m.c) x?.cand(m.c); return; }
       if (!m.r) return;

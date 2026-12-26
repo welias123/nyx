@@ -13,6 +13,7 @@ import { pickCodec, av1SendCheck, av1RecvCheck, codecName, tune } from './codec.
 import { PLAY_KBPS } from './playrate.js';
 import { readPing, showPing, usedPair } from './ping.js';
 import { playSound, stopSound, MAX_VOL } from './loud.js';
+import { getMic, closeMic, noiseButton, toggleNoise } from './mic.js';
 import { remoteHello, remoteMsg, remoteGone, remoteCheck, decorateRemote, controlBtn, toggleControl, giveControl, endControl } from './remote.js';
 import { openPlay, playBtn, playOwner } from './play.js';
 
@@ -57,29 +58,6 @@ export const currentPeer = () => C?.peer || null;
 export const inCall = () => !!C;
 
 // ---------- Mikrofon ----------
-export async function getMic() {
-  const audio = {
-    echoCancellation: settings.echoCancellation,
-    noiseSuppression: settings.noiseSuppression,
-    autoGainControl: settings.autoGain,
-    channelCount: 1,
-  };
-  if (settings.inputDevice !== 'default') audio.deviceId = { exact: settings.inputDevice };
-  let raw;
-  try { raw = await navigator.mediaDevices.getUserMedia({ audio }); }
-  catch (e) {
-    if (e.name === 'OverconstrainedError' || e.name === 'NotFoundError') raw = await navigator.mediaDevices.getUserMedia({ audio: true });
-    else throw e;
-  }
-  const ctx = new AudioContext();
-  const src = ctx.createMediaStreamSource(raw);
-  const gain = ctx.createGain(); gain.gain.value = settings.inputVolume / 100;
-  const analyser = ctx.createAnalyser(); analyser.fftSize = 512;
-  const dest = ctx.createMediaStreamDestination();
-  src.connect(gain); gain.connect(analyser); gain.connect(dest);
-  return { raw, ctx, gain, analyser, track: dest.stream.getAudioTracks()[0] };
-}
-
 export function level(an) {
   if (!an) return 0;
   const buf = new Uint8Array(an.fftSize);
@@ -92,7 +70,7 @@ export function micShouldBeOn() {
   return !callState.muted && !callState.deaf && (!settings.pushToTalk || pttDown);
 }
 function applyMic() {
-  if (C?.mic) C.mic.track.enabled = micShouldBeOn();
+  C?.mic?.on(micShouldBeOn());
   sendState();
   emit('micstate');
 }
@@ -139,20 +117,24 @@ export function initCallHotkeys() {
     if (k === 'inputVolume') C.mic.gain.gain.value = settings.inputVolume / 100;
     if (['outputDevice', 'outputVolume'].includes(k)) applyOutput();
     if (k === 'pushToTalk') applyMic();
-    if (['inputDevice', 'noiseSuppression', 'echoCancellation', 'autoGain'].includes(k)) refreshMic();
+    if (['inputDevice', 'noiseMode', 'echoCancellation', 'autoGain'].includes(k)) refreshMic();
+    if (k === 'noiseMode') renderVoicePanel();
   });
   addEventListener('beforeunload', () => { if (C) updateDoc(C.ref, { status: 'ended' }).catch(() => {}); });
 }
 
+let micTurn = 0;
 async function refreshMic() {
   if (!C) return;
+  const turn = ++micTurn, c = C;
   try {
     const m = await getMic();
+    if (C !== c || turn !== micTurn) return closeMic(m); // aufgelegt oder schon wieder umgeschaltet
     const old = C.mic;
     C.mic = m;
     await C.tx[0].sender.replaceTrack(m.track);
     applyMic();
-    old.raw.getTracks().forEach(t => t.stop()); old.ctx.close().catch(() => {});
+    closeMic(old);
   } catch (e) { toast(`Mikrofon wechseln fehlgeschlagen: ${e.message}`, 'error'); }
 }
 
@@ -204,7 +186,8 @@ function onRemoteTrack(e, pc) {
   C.remote[kind] = ms;
   if (kind === 'audio') {
     C.audioEl.srcObject = ms;
-    try { const src = C.mic.ctx.createMediaStreamSource(ms); C.peerAnalyser = C.mic.ctx.createAnalyser(); C.peerAnalyser.fftSize = 512; src.connect(C.peerAnalyser); } catch {}
+    // Eigener Kontext: Der vom Mikrofon wird beim Umschalten geschlossen, dann bliebe der grüne Ring vom anderen dunkel
+    try { const x = C.ear ||= new AudioContext(), src = x.createMediaStreamSource(ms); C.peerAnalyser = x.createAnalyser(); C.peerAnalyser.fftSize = 512; src.connect(C.peerAnalyser); } catch {}
   }
   if (kind === 'screen' || kind === 'screenAudio') smoothReceiver(e.receiver || e.transceiver?.receiver);
   if (kind === 'screenAudio') C.screenAudioEl.srcObject = ms;
@@ -783,8 +766,7 @@ function finish(reason) {
   snd.stopRingback();
   remoteGone(c.peer);
   try { c.pc?.close(); } catch {}
-  c.mic?.raw.getTracks().forEach(t => t.stop());
-  c.mic?.ctx.close().catch(() => {});
+  closeMic(c.mic); c.ear?.close().catch(() => {});
   c.cam?.getTracks().forEach(t => t.stop());
   c.screen?.getTracks().forEach(t => t.stop());
   stopSound(c.audioEl); c.audioEl.remove(); c.screenAudioEl.remove();
@@ -1330,12 +1312,14 @@ export function renderVoicePanel() {
     <div class="vp-btns">
       <button class="vp-btn ${C.cam ? 'on' : ''}" data-v="cam">${icon(C.cam ? 'video' : 'videoOff')}<span>Kamera</span></button>
       <button class="vp-btn ${C.screen ? 'on live' : ''}" data-v="screen">${icon('screen')}<span>${C.screen ? 'Stream aus' : 'Bildschirm'}</span></button>
+      ${noiseButton()}
     </div>`;
   box.onclick = e => {
     const v = e.target.closest('[data-v]')?.dataset.v;
     if (v === 'hangup') hangup();
     if (v === 'cam') toggleCam();
     if (v === 'screen') openStreamDialog();
+    if (v === 'noise') toggleNoise();
     if (v === 'open' && C) emit('openChat', C.peer);
   };
 }

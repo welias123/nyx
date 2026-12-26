@@ -6,6 +6,7 @@ import { RINGTONES, MESSAGE_TONES, previewRingtone, previewMessageTone, applySin
 import { RESOLUTIONS, FPS, qualityOf, nearestFps, uploadNeed, fpsAllowed } from './call.js';
 import { mediaField, gamePicker, favoritesEditor, profileCardHTML, bindProfileCard, claimUsername, saveProfile, USERNAME_RE, BANNER_COLORS, isUsernameFree } from './profile.js';
 import { el, esc, icon, toast, avatarHTML, copyText, debounce } from './ui.js';
+import { getMic, closeMic } from './mic.js';
 import { desktop } from './desktop.js';
 import { myDetectedGame } from './activity.js';
 import { on as onEvt } from './state.js';
@@ -264,15 +265,20 @@ const RENDER = {
       </div>
       <div class="ptt-row" ${settings.pushToTalk ? '' : 'hidden'}><span>Taste:</span><button class="btn ghost kbd-btn" id="ptt-key">${esc(settings.pttLabel)}</button><small class="muted">Klicken und neue Taste drücken. (Funktioniert, solange Nyx im Vordergrund ist.)</small></div>
       <h3>Sprachverarbeitung</h3>
-      ${toggleRow('noiseSuppression', 'Rauschunterdrückung', 'Filtert Tastatur, Lüfter &amp; Hintergrundgeräusche')}
+      <p class="muted small">Geräuschunterdrückung: Hör sie dir oben an, mit „Test starten“ und „Mich selbst hören“.</p>
+      <div class="radio-cards three" id="noise">${[['off', 'Aus', 'Man hört alles'], ['normal', 'Normal', 'Weniger Rauschen, zum Beispiel vom Lüfter'], ['strong', 'Stark', 'Auch Tastatur und Klicken gehen weg']].map(([v, t, d]) =>
+        `<label class="rcard ${settings.noiseMode === v ? 'active' : ''}"><input type="radio" name="noise" data-set="noiseMode" value="${v}" ${settings.noiseMode === v ? 'checked' : ''}><b>${t}</b><small>${d}</small></label>`).join('')}</div>
       ${toggleRow('echoCancellation', 'Echo-Unterdrückung', 'Verhindert, dass dein Freund sich selbst hört')}
       ${toggleRow('autoGain', 'Automatische Lautstärke', 'Gleicht leise und laute Stimme aus')}
       <h3>Kamera</h3>
       <label class="field"><span>Kamera</span><select class="input" data-set="videoDevice" id="dev-cam"></select></label>
       <div class="cam-test"><video id="cam-prev" autoplay playsinline muted class="mirror"></video><button class="btn ghost" id="cam-btn">${icon('video')} Kamera testen</button></div>`;
 
-    bindSettings(root, k => { if (k === 'outputDevice') applySink(); });
-    let test = null, camStream = null;
+    bindSettings(root, k => {
+      if (k === 'outputDevice') applySink();
+      if (k === 'noiseMode') root.querySelectorAll('#noise .rcard').forEach(c => c.classList.toggle('active', c.querySelector('input').checked));
+    });
+    let test = null, testing = false, turn = 0, camStream = null;
 
     async function fillDevices() {
       const devs = await navigator.mediaDevices.enumerateDevices();
@@ -297,16 +303,14 @@ const RENDER = {
 
     // Mikrofon-Test
     const btn = root.querySelector('#mt-btn'), bar = root.querySelector('#mt-bar'), loop = root.querySelector('#mt-loop');
+    const stopTest = () => { testing = false; turn++; test?.stop(); test = null; btn.innerHTML = `${icon('mic')} Test starten`; };
     async function startTest() {
-      const audio = { echoCancellation: settings.echoCancellation, noiseSuppression: settings.noiseSuppression, autoGainControl: settings.autoGain };
-      if (settings.inputDevice !== 'default') audio.deviceId = { exact: settings.inputDevice };
-      const raw = await navigator.mediaDevices.getUserMedia({ audio });
-      const ctx = new AudioContext();
-      const src = ctx.createMediaStreamSource(raw);
-      const gain = ctx.createGain(); gain.gain.value = settings.inputVolume / 100;
-      const an = ctx.createAnalyser(); an.fftSize = 512;
+      stopTest();
+      testing = true;
+      const mine = turn, m = await getMic(), { ctx, gain, analyser: an } = m; // genau wie im Anruf
+      if (mine !== turn) return closeMic(m); // inzwischen umgeschaltet oder gestoppt
       const out = ctx.createGain(); out.gain.value = loop.checked ? 1 : 0;
-      src.connect(gain); gain.connect(an); gain.connect(out); out.connect(ctx.destination);
+      gain.connect(out); out.connect(ctx.destination);
       if (ctx.setSinkId && settings.outputDevice !== 'default') ctx.setSinkId(settings.outputDevice).catch(() => {});
       const buf = new Uint8Array(an.fftSize);
       let raf;
@@ -318,22 +322,22 @@ const RENDER = {
         raf = requestAnimationFrame(tick);
       };
       tick();
-      test = { stop() { cancelAnimationFrame(raf); raw.getTracks().forEach(t => t.stop()); ctx.close(); bar.style.width = '0'; }, out };
+      test = { stop() { cancelAnimationFrame(raf); closeMic(m); bar.style.width = '0'; }, out };
       btn.innerHTML = `${icon('stop')} Test stoppen`;
     }
     btn.onclick = async () => {
-      if (test) { test.stop(); test = null; btn.innerHTML = `${icon('mic')} Test starten`; return; }
-      try { await startTest(); } catch (e) { toast(`Mikrofon: ${e.message}`, 'error'); }
+      if (testing) return stopTest();
+      try { await startTest(); } catch (e) { stopTest(); toast(`Mikrofon: ${e.message}`, 'error'); }
     };
     loop.onchange = () => { if (test) test.out.gain.value = loop.checked ? 1 : 0; };
     root.addEventListener('change', e => {
-      if (test && ['inputDevice', 'noiseSuppression', 'echoCancellation', 'autoGain'].includes(e.target.dataset.set)) { test.stop(); test = null; startTest().catch(() => {}); }
+      if (testing && ['inputDevice', 'noiseMode', 'echoCancellation', 'autoGain'].includes(e.target.dataset.set)) startTest().catch(stopTest);
     });
 
     // Eingabemodus
     root.querySelectorAll('input[name=mode]').forEach(r => r.addEventListener('change', () => {
       setSetting('pushToTalk', r.value === 'ptt');
-      root.querySelectorAll('.rcard').forEach(c => c.classList.toggle('active', c.contains(r) ? r.checked : !r.checked));
+      r.closest('.radio-cards').querySelectorAll('.rcard').forEach(c => c.classList.toggle('active', c.contains(r) ? r.checked : !r.checked));
       root.querySelector('.ptt-row').hidden = r.value !== 'ptt';
     }));
     const kb = root.querySelector('#ptt-key');
@@ -362,7 +366,7 @@ const RENDER = {
     };
 
     return () => {
-      test?.stop(); camStream?.getTracks().forEach(t => t.stop());
+      stopTest(); camStream?.getTracks().forEach(t => t.stop());
       navigator.mediaDevices.removeEventListener('devicechange', fillDevices);
       return true;
     };

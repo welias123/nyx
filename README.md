@@ -11,7 +11,7 @@ Nyx ist eine Windows-App (.exe) wie Discord, nur für dich und deine Kollegen:
 - **Sprachkanäle** mit mehreren Leuten gleichzeitig: Kamera, Bildschirm teilen und „Stream ansehen“ wie bei Discord, Lautstärke pro Person
 - **Sprach- & Videoanrufe** direkt von PC zu PC mit eigenen, synthetisierten **Klingeltönen** (Nyx Theme, Night Trap, Neon Drive, Hyperpulse, 8-Bit Hero, Crystal, Void, Klassisch) und 6 auswählbaren **Nachrichten-Tönen**. Anruf-Fenster mit **X wegklicken** und später oben im Chat annehmen
 - **Bildschirm teilen** wie bei Discord: eigener Auswähler mit allen **Monitoren** (Hauptbildschirm vorausgewählt) und **einzelnen Fenstern**, bis **1440p (2K) oder Quelle mit 60 FPS**, mit PC-Sound, Live-Anzeige von Auflösung / FPS / Bitrate
-- **Einstellungen**: Mikrofon, Lautsprecher, Kamera, Mikro-Test, Rauschunterdrückung, Echo-Unterdrückung, Push-to-Talk, Stream-Qualität, Klingelton, Benachrichtigungen, 8 Farbthemen, Effekte
+- **Einstellungen**: Mikrofon, Lautsprecher, Kamera, Mikro-Test, Geräuschunterdrückung (normal oder stark, filtert auch Tastatur und Klicken), Echo-Unterdrückung, Push-to-Talk, Stream-Qualität, Klingelton, Benachrichtigungen, 8 Farbthemen, Effekte
 - **Windows-Extras**: eigene Titelleiste, Tray-Icon, globale Hotkeys (Strg+Umschalt+M / D funktionieren auch im Spiel), Autostart, **automatische Updates über GitHub**
 
 **Kosten: 0 €.** Du brauchst keinen eigenen Server:

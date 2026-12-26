@@ -851,7 +851,7 @@ async function pull(f, owner, name, j, have) {
     beat = setInterval(() => {
       if (!held && Date.now() - last > 25_000) fail(err(`${name} schickt nichts mehr.`));
       say(dc, { max: oldRate(), mode: mode(state.watchAt) });
-      if (beats++ % 3 === 0) wayOf(pc).then(w => { j.vpn = w === 'VPN'; desktop?.callAlive?.(`Datei laden ${((j.speed || 0) / 1e6).toFixed(2)} MB/s weg=${w}`); }).catch(() => {}); // hält auch das WLAN ruhig
+      if (beats++ % 3 === 0) wayOf(pc).then(w => { j.vpn = w === 'VPN'; desktop?.callAlive?.(`Datei laden ${((j.speed || 0) / 1e6).toFixed(2)} MB/s art=${take ? 'neu' : 'alt'} weg=${w}`); }).catch(() => {}); // hält auch das WLAN ruhig
     }, 3000);
     say(dc, { from: have.got, max: oldRate(), mode: mode(state.watchAt), v: 2 });
     await Promise.race([all, broken]);

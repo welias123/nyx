@@ -6,10 +6,11 @@ import { iceServers } from './firebase-config.js';
 import { direct } from './direct.js';
 import { state, emit, on, setCleanup } from './state.js';
 import { settings, onSetting } from './settings-store.js';
-import { callState, getMic, level, micShouldBeOn, setEncoding, preferH264, boostSdp, openStreamPicker, fpsTxt, newBwGuard, guardScreenBitrate, guardNote, smoothReceiver, screenIsStill, streamLogRecv, streamLogSend, senderLimit, slimNote, inCall, hangupIfAny, toggleMute, toggleDeaf } from './call.js';
+import { callState, level, micShouldBeOn, setEncoding, preferH264, boostSdp, openStreamPicker, fpsTxt, newBwGuard, guardScreenBitrate, guardNote, smoothReceiver, screenIsStill, streamLogRecv, streamLogSend, senderLimit, slimNote, inCall, hangupIfAny, toggleMute, toggleDeaf } from './call.js';
 import { can, profileOf, nameIn, ensureProfile, openVoiceChannel } from './servers.js';
 import { pickCodec, av1SendCheck, av1RecvCheck } from './codec.js';
 import { readPing, showPing } from './ping.js';
+import { getMic, closeMic, noiseButton, toggleNoise } from './mic.js';
 import { playSound, stopSound, MAX_VOL } from './loud.js';
 import { remoteHello, remoteMsg, remoteGone, remoteCheck, decorateRemote, controlBtn, toggleControl, giveControl, endControl } from './remote.js';
 import { openPlay, playBtn, playOwner } from './play.js';
@@ -153,8 +154,7 @@ export async function leaveVoice(switching = false) {
 }
 
 function cleanupMedia(v) {
-  v.mic?.raw.getTracks().forEach(t => t.stop());
-  v.mic?.ctx.close().catch(() => {});
+  closeMic(v.mic); v.ear?.close().catch(() => {});
   v.cam?.getTracks().forEach(t => t.stop());
   v.screen?.getTracks().forEach(t => t.stop());
   v.stageEl?.remove();
@@ -331,7 +331,7 @@ function onTrack(v, p, pc, e) {
   p.remote[kind] = ms;
   if (kind === 'audio') {
     p.audioEl.srcObject = ms;
-    try { const src = v.mic.ctx.createMediaStreamSource(ms); p.analyser = v.mic.ctx.createAnalyser(); p.analyser.fftSize = 512; src.connect(p.analyser); } catch {}
+    try { const x = v.ear ||= new AudioContext(), src = x.createMediaStreamSource(ms); p.analyser = x.createAnalyser(); p.analyser.fftSize = 512; src.connect(p.analyser); } catch {} // eigener Kontext, siehe call.js
   }
   if (kind === 'screen' || kind === 'screenAudio') smoothReceiver(e.receiver || e.transceiver?.receiver);
   if (kind === 'screenAudio') p.screenAudioEl.srcObject = ms;
@@ -376,7 +376,7 @@ function updateScreenSenders() {
 // ================= Mikrofon, Ton, Kamera, Bildschirm =================
 function applyMic() {
   if (!V) return;
-  V.mic.track.enabled = micOn();
+  V.mic.on(micOn());
   pushEntry();
   renderStage();
 }
@@ -391,18 +391,22 @@ function applyOutput() {
   }
 }
 
+let micTurn = 0;
 onSetting(async k => {
   if (!V) return;
   if (k === 'inputVolume') V.mic.gain.gain.value = settings.inputVolume / 100;
   if (['outputDevice', 'outputVolume'].includes(k)) applyOutput();
   if (k === 'pushToTalk') applyMic();
-  if (['inputDevice', 'noiseSuppression', 'echoCancellation', 'autoGain'].includes(k)) {
+  if (k === 'noiseMode') { const box = $('#voice-panel'); if (box) renderVoiceRoomPanel(box); }
+  if (['inputDevice', 'noiseMode', 'echoCancellation', 'autoGain'].includes(k)) {
+    const turn = ++micTurn, v = V;
     try {
       const m = await getMic();
+      if (V !== v || turn !== micTurn) return closeMic(m); // schon weg oder schon wieder umgeschaltet
       const old = V.mic; V.mic = m;
       for (const p of V.peers.values()) if (p.tx[0]) await p.tx[0].sender.replaceTrack(m.track);
       applyMic();
-      old.raw.getTracks().forEach(t => t.stop()); old.ctx.close().catch(() => {});
+      closeMic(old);
     } catch (e) { toast(`Mikrofon wechseln fehlgeschlagen: ${e.message}`, 'error'); }
   }
 });
@@ -772,12 +776,14 @@ export function renderVoiceRoomPanel(box) {
     <div class="vp-btns">
       <button class="vp-btn ${V.cam ? 'on' : ''}" data-v="cam">${icon(V.cam ? 'video' : 'videoOff')}<span>Kamera</span></button>
       <button class="vp-btn ${V.screen ? 'on live' : ''}" data-v="screen">${icon('screen')}<span>${V.screen ? 'Stream aus' : 'Bildschirm'}</span></button>
+      ${noiseButton()}
     </div>`;
   box.onclick = e => {
     const a = e.target.closest('[data-v]')?.dataset.v;
     if (a === 'leave') leaveVoice();
     if (a === 'cam') toggleVoiceCam();
     if (a === 'screen') toggleVoiceScreen();
+    if (a === 'noise') toggleNoise();
     if (a === 'open' && V) { if (V.group) import('./groups.js').then(m => m.openGroup(V.sid)); else openVoiceChannel(V.sid, V.cid); }
   };
 }

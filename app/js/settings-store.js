@@ -8,7 +8,7 @@ export const DEFAULTS = {
   videoDevice: 'default',
   inputVolume: 100,
   outputVolume: 100,
-  noiseSuppression: true,
+  noiseMode: 'normal',   // Geräuschunterdrückung: off, normal oder strong (mic.js)
   echoCancellation: true,
   autoGain: true,
   pushToTalk: false,
@@ -48,6 +48,7 @@ function load() {
       if (saved.ringtone === 'neon') saved.ringtone = 'nyx';
       saved.desktopNotifs = true;
     }
+    if (saved.noiseSuppression === false && !saved.noiseMode) saved.noiseMode = 'off'; // bis 1.8.4 gab es nur an oder aus
     return { ...DEFAULTS, ...saved };
   }
   catch { return { ...DEFAULTS }; }
